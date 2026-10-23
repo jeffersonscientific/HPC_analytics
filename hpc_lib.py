@@ -1,17 +1,25 @@
 # functions, classes, and other helper bits for HPC_analytics notebooks and other libs.
 #
 import os
-import sys
 import math
 import numpy
 import numpy.lib.recfunctions as nrf
+#
 import scipy
 import scipy.constants
 #import matplotlib
 import matplotlib.dates as mpd
 #import pylab as plt
 import datetime as dtm
-import pytz
+import zoneinfo
+#
+# 2026-08-2024 yoder: handle python@3.9 --> @3.12 transition: just import zoneinfo and use 
+#.  zoneinfo.ZoneInfo or dtm.timezone.utc instead of pytz .
+import sys
+import platform
+py_version = sys.version
+py_version_info = sys.version_info
+#
 import multiprocessing as mpp
 import pickle
 import json
@@ -24,8 +32,19 @@ import dataclasses
 #import numba
 import pandas
 #
-#2025-10-24:
-# belated updage: dataclass has been added, and is kind of important to newer notebooks.
+try:
+    from . import nodelist_parser as hpc_nlp
+except:
+    import nodelist_parser as hpc_nlp
+#
+# 2026-08-04 yoder:
+# We added TRESUsageIn{min,ave,max}, to parse out gpu_mem, gpu_util, and energy data. However when we write
+#  the HDF5, the TRESUsageIn{} fields are gigantically long string types, so a 180 daty SERC HDF5 balloons from 
+#. ~600 GB to at least 6TB (wehere I kill it).
+# CHANGE: modify SACCT_obj.write_hdf5() to omit some fields.
+#
+# 2025-10-24:
+# belated update: dataclass has been added, and is kind of important to newer notebooks.
 #
 # 2023-12-11 yoder:
 # TODO: add class sinfo_nodes() (or something like it...), based on this query:
@@ -56,9 +75,13 @@ dt_mpd_epoch = 719163.0
 # Generally, I think we don't use these any longer. We get these natively from the data.
 #serc_user_ids = ['biondo', 'beroza', 'sklemp', 'harrisgp', 'gorelick', 'edunham', 'sagraham', 'omramom', 'aditis2', 'oneillm', 'jcaers', 'mukerji', 'glucia', 'tchelepi', 'lou', 'segall', 'horne', 'leift']
 
+# 2026-10-02 yoder:
+# DEPRECATION
+#. This is old code from Mazama. Mazama is no more, so let's get rid of it. First, we'll comment away; then delete next time
+#. we look into it.
 # These are used for some reporting code, that should be moved
-user_exclusions = ['myoder96', 'dennis']
-group_exclusions = ['modules']
+# user_exclusions = ['myoder96', 'dennis']
+# group_exclusions = ['modules']
 #
 def str2date(dt_str, verbose=0):
     try:
@@ -154,7 +177,7 @@ def elapsed_time_2_sec_v(tm_in, verbose=0):
     return numpy.dot([day_2_sec, 3600., 60., 1.], [float(x) for x in (days, h, m, s)])
     #return float(days)*day_2_sec + float(h)*3600. + float(m)*60. + float(s)
 #
-kmg_vals = {'k':1E3, 'm':1E6, 'g':1E9, 't':1E12}
+kmg_vals = {'k':1E3, 'kb':1E3, 'm':1E6, 'mb':1E6, 'g':1E9, 'gb':1E9, 't':1E12, 'tb':1E12 }
 def kmg_to_num(x):
     '''
     # convert something like 25k to 25000
@@ -163,18 +186,44 @@ def kmg_to_num(x):
     #
     #if isinstance(x, (float, int)):
     #    return x
+    if isinstance(x,bytes):
+        x = x.decode()
     try:
         return float(x)
     except:
       pass
     #
     if x is None or x=='':
+      #print('*** DEBUG: Returning None for NONE or BLANK')
       return None
     #
     try:
-        return float(x[:-1]) * kmg_vals[x[-1].lower()]
+        for ky in kmg_vals.keys():
+            ky = ky.lower()
+            if x.lower().endswith(ky):
+                #kmg_val = kmg_vals[ky]
+                #kmg_ky = ky
+                #break
+                return float(x[:-len(ky)]) * kmg_vals[ky]
+            #
+        #
+        # TODO: handle k, kb, m, mb, etc. ?
+        #return float(x[:-1]) * kmg_vals[x[-1].lower()]
     except:
+        #print('*** DEBUG: Returning NONE for failed to find key?')
         return None
+#
+def num_to_kmg(num,n_places=2):
+    if num == 0:
+        return '0'
+    #ord_to_lbl = {0:'', 3:'k', 6:'m', 9:'g', 12:'t', 15:'p'}
+    ord_to_lbl = {0:'', 3:'kb', 6:'mb', 9:'gb', 12:'tb', 15:'pb'}
+    expon = int(numpy.log10(num)/3.)*3.
+    #
+    coef = num*(10**-expon)
+    
+    return f'{coef:.2f}{ord_to_lbl[expon]}'
+#
 def space_replacer(s, space_to='_', space_ord=32):
     # NOTE: There is a proper python way to do this...
     # NOTE: default is to replace space with '_', but can be abstracted. Let's also handle bytearrays...
@@ -188,6 +237,61 @@ def space_replacer(s, space_to='_', space_ord=32):
     #    s = str(s)
     return str(s).replace(chr(space_ord), space_to)
 #
+# add a numpy.version  safe handler for quantile() that handles weights. Note that going forward,
+#. if we want to enforce numpy@>2.x, we can just use numpy.quantile() or unweighted numpy.quantile()
+if int(numpy.version.version.split('.')[0])>=2:
+    # TODO: alwasy define weighted_quantile(), eg as weighted_quantile_python(), for testing. 
+    #. then this if-logic assigns weighted_quantile() to one of these two functions. Really though, we're
+    #. only going to support numpy<2.0 for a little longer...
+    #
+    def weighted_quantile(values, quantiles, weights=None):
+        return numpy.quantile(values, quantiles, weights=weights, method="inverted_cdf")
+else:
+    
+    def weighted_quantile(values, quantiles, weights=None, values_sorted=False):
+        """
+        Computes weighted quantiles using 1D linear interpolation.
+        Note that for numpy@ >2.0, weights= is supported in numpy.quantile(). 
+        For any computation in volume, numpy should be upgraded and the numpy implementaiton should be used.
+        
+        :param values: array-like data
+        :param quantiles: array-like with target quantiles in [0, 1]
+        :param sample_weight: array-like of the same length as `values`
+        :param values_sorted: bool, if True, skips sorting the initial array
+        :return: numpy.array with computed quantiles
+        """
+        print('** DEPRECATION WARNING: Running a mostly Python version of weighted_quantile meant to support numpy@<2.0.')
+        print('**  This function will be depradcated soon; please replace with ')
+        print('**  numpy.quantile(X,qs,weights=None, method=inverted_cdf)')
+        
+        if weights is None:
+            weights = numpy.ones(len(values))
+        values = numpy.asarray(values)
+        quantiles = numpy.asarray(quantiles)
+        sample_weight = weights
+        
+        if sample_weight is None:
+            sample_weight = numpy.ones(len(values))
+        else:
+            sample_weight = numpy.asarray(sample_weight)
+            
+        assert numpy.all(quantiles >= 0) and numpy.all(quantiles <= 1), "Quantiles must be in [0, 1]"
+        
+        # 1. Sort values and weights if not already sorted
+        if not values_sorted:
+            sorter = numpy.argsort(values)
+            values = values[sorter]
+            sample_weight = sample_weight[sorter]
+            
+        # 2 & 3. Compute continuous cumulative weights
+        weighted_quantiles = numpy.cumsum(sample_weight) - 0.5 * sample_weight
+        
+        # 4. Normalize to the interval [0, 1]
+        weighted_quantiles -= weighted_quantiles[0]
+        weighted_quantiles /= weighted_quantiles[-1]
+        
+        # 5. Interpolate to find the target quantile value
+        return numpy.interp(quantiles, weighted_quantiles, values)
 #
 dtm_handler_default = str2date_num
 #
@@ -202,7 +306,7 @@ default_SLURM_types_dict = {'User':str, 'JobID':str, 'JobName':str, 'Partition':
                 'MaxVMSize':kmg_to_num,'AveVMSize':kmg_to_num,  'NNodes':int, 'NCPUS':int,
                  'MinCPU':str, 'SystemCPU':elapsed_time_2_day, 'UserCPU':elapsed_time_2_day, 'TotalCPU':elapsed_time_2_day,
                 'NTasks':int,'MaxDiskWrite':kmg_to_num, 'AveDiskWrite':kmg_to_num,
-                    'MaxDiskRead':kmg_to_num, 'AveDiskRead':kmg_to_num
+                    'MaxDiskRead':kmg_to_num, 'AveDiskRead':kmg_to_num, 'nodelist': str
                 }
 #
 # yoder, 2022-08-11: updating default_SLURM_types_dict, mostly to facilitate SQUEUE calls. separating it out
@@ -223,8 +327,8 @@ del dst_ul
 default_SLURM_types_dict.update({'Account':str})
 #
 # NEW:
-# But I'm not sure we'll end up using these, since we have to parse them out of TRESUtilIn_{min/ave/max/tot}
-# We do seem to need a handler for the TRESUtilIN_ cols themselves, so we don't just pick up the first empty row.
+# But I'm not sure we'll end up using these, since we have to parse them out of TRESUsageIn_{min/ave/max/tot}
+# We do seem to need a handler for the TRESUsageIn_ cols themselves, so we don't just pick up the first empty row.
 default_SLURM_types_dict.update({f'gpumem_{s}':kmg_to_num for s in ('min', 'ave', 'max')})
 default_SLURM_types_dict.update({f'gpuutil_{s}':int for s in ('min', 'ave', 'max')})
 default_SLURM_types_dict.update({f'energy_{s}':int for s in ('min', 'ave', 'max')})
@@ -243,7 +347,9 @@ def get_sacct_direct_or_hdf5(partition='serc',
                   sacct_data_path=None,
                   sacct_h5_file=None,
                   n_cpu=None,
-                  no_hdf5=False
+                  no_hdf5=False,
+                  subquery_days=7,
+                  add_format_list=None
                   ):
     #
     '''
@@ -277,7 +383,7 @@ def get_sacct_direct_or_hdf5(partition='serc',
         print('*** dates: {} - {}'.format(start_date, end_date))
         print(f'*** sacct_h5_file [{os.path.isfile(sacct_h5_file)}]: {sacct_h5_file}')
     if not os.path.isdir(sacct_data_path):
-        os.path.makedirs(sacct_data_path)
+        os.makedirs(sacct_data_path)
     #
     if os.path.isfile(sacct_h5_file) and not no_hdf5:
         if verbose:
@@ -296,7 +402,9 @@ def get_sacct_direct_or_hdf5(partition='serc',
         # hpc_lib.
         SACCT_obj = SACCT_data_direct(group=group, partition=partition, start_date=str(start_date),
                                               n_cpu=n_cpu, verbose=verbose, delim=delim_sacct,
-                                              end_date=str(end_date), keep_raw_data=False)
+                                              end_date=str(end_date), keep_raw_data=False, subquery_days=subquery_days,
+                                              add_format_list=add_format_list
+                                              )
         if verbose:
             print(f'** writing HDF5: {sacct_h5_file}')
         SACCT_obj.write_hdf5(sacct_h5_file)
@@ -312,6 +420,12 @@ class SACCT_data_handler(object):
     # base class for  SACCT data object (what we usually call
     # SACCT_obj). The original version expects an input file, because the
     # SACCT query on the original host machine was REALLY slow.
+    #
+    # NOTE: that some SLURM (eg, SINFO) direct query functions might not be included here. They will not work
+    #. correctly if they are run on a different system... which is sort of the idea behind the HDF5 variant and
+    #. subclasses -- to be able to take the HDF5 or input data to a new place.
+    #. So:
+    # TODO: Bundle SINFO into SACCT_obj and write SINFO --> HDF5 for portability?
     '''
     #
     # TODO: write GRES (gpu, etc. ) handler functions.
@@ -331,13 +445,16 @@ class SACCT_data_handler(object):
     #
     # Yoder 2025-11-3: Add pram to exclude pending or running jobs based on End Date field. We have in the past used
     #. STATE=COMPLETE, but this excludes failed jobs, which can amount to A LOT of compute time.
+    # Yoder 2026-08-04 yoder:
+    #. adding self.skip_cols_h5 , to avoid writing long string cols to HDF5 -- which makes HDF5 so big...
     #
     def __init__(self, data_file_name=None, delim='|', max_rows=None, types_dict=None, chunk_size=1000, n_cpu=None,
                  n_points_usage=1000, verbose=0, keep_raw_data=False, h5out_file=None, qs_default=[.25,.5,.75,.9],
+                 skip_cols_h5=None,
                  **kwargs):
         '''
         # handler object for sacct data.
-        #
+        # @skip_cols_h5: list (string or list type) of columns to *not* write to HDF5, to avoid very large H5 outpu
         #@keep_raw_data: we compute a jobs_summary[] table, which probably needs to be an HDF5 object, as per memory
         #  requirements, But for starters, let's optinally dump the raw data. we shouldn't actually need it for
         #  anything we're doing right now. if it comes to it, maybe we dump it as an HDF5 or actually build a DB of some sort.
@@ -348,6 +465,12 @@ class SACCT_data_handler(object):
         #
         n_cpu = int(n_cpu or 1)
         n_cpu = int(n_cpu)
+        #
+        # default skip_cols_h5, then handle string-type input. Assume comma delimited for now.
+        if skip_cols_h5 is None:
+            skip_cols_h5 = ['TRESUsageInMin', 'TRESUsageInAve','TRESUsageInMax', 'TRESUsageInTot']
+        if isinstance(skip_cols_h5, str):
+            skip_cols_h5 = skip_cols_h5.split(',')
         #
         if types_dict is None:
             #
@@ -435,10 +558,13 @@ class SACCT_data_handler(object):
         # @tresin_{min,ave,max}: TRESIn_{} data. If not using default from default or provided jobs_summary,
         #. these are columns of data.
         # Note: We're mostly copying the get_NGPUs() workflow, except we'll create [[ky,vl], ...] arrays/dicts
-        # for each TRESIn, then... let's plan to return a full recarray with 4 x n_categories columns
+        # for each TRESIn in jobs_summary, then... let's plan to return a full recarray with m x n_categories columns
         # and len(jobs_summary or {input_data}) rows.
         #
         # TODO: ? Also collect TRESUsageIn{min,max}{Node,Task}: Shows the nodename and task rank of the min/max quant.
+        # TODO (ToConsider): modify this to run after the main data collection, with separate and independent queries,
+        #  in order to reduce memory requirements. These fileds are killing us wrt memory (eg. --partition=normal jobs)
+        #. EoM with 96GB.
         '''
         #
         # bercause we have to convert and type the data, this can't really be abstracted/passed as
@@ -449,17 +575,47 @@ class SACCT_data_handler(object):
             jobs_summary = self.jobs_summary
         #
         # TRES columns, from SACCT. Default is to use the jobs_summary data, but
-        #. a vector can be passed for those data.
-        if TUI_min is None:
-            TUI_min = jobs_summary['TRESUsageInMin']
-        if TUI_ave is None:
-            TUI_ave = jobs_summary['TRESUsageInAve']
-        if TUI_max is None:
-            TUI_max = jobs_summary['TRESUsageInMax']
-        if TUI_tot is None:
-            TUI_tot = jobs_summary['TRESUsageInTot']
+        #. a vector can be passed for those data. Handle the case where we have not querried
+        #. for a given field.
         #
-        if not numpy.prod([len(X)==len(TUI_min) for X in [TUI_ave, TUI_max, TUI_tot]]):
+        # The types of TRES we will evaluate and package into the return dataset:
+        #. There must be a better way to do this, maybe recursively?
+        return_tres_dtypes = []
+        TUIs = []
+        # each TRESUsage* might not be in jobs_summary.
+        if TUI_min is None and 'TRESUsageInMin' in jobs_summary.dtype.names:
+            TUI_min = jobs_summary['TRESUsageInMin']
+            #return_tres_dtypes += ['min']
+            #TUIs += [TUI_min]
+        #
+        if TUI_ave is None and 'TRESUsageInAve' in jobs_summary.dtype.names:
+            TUI_ave = jobs_summary['TRESUsageInAve']
+            #return_tres_dtypes += ['ave']
+            #TUIs += [TUI_ave]
+        #
+        if TUI_max is None and 'TRESUsageInMax' in jobs_summary.dtype.names:
+            TUI_max = jobs_summary['TRESUsageInMax']
+            #return_tres_dtypes += ['max']
+            #TUIs += [TUI_max]
+        #
+        if TUI_tot is None and 'TRESUsageInTot' in jobs_summary.dtype.names:
+            TUI_tot = jobs_summary['TRESUsageInTot']
+            #return_tres_dtypes += ['tot']
+            #TUIs += [TUI_tot]
+        #
+        # Now, TUI_* will be None, or have some value. construct return handler arrays:
+        #  (this is not very efficient, but it's small, so it should be ok, and it is easy(ish) to read.)
+        for tui, ftype in [(TUI_min, 'min'), (TUI_ave, 'ave'), (TUI_max, 'max'), (TUI_tot, 'tot')]:
+            if tui is None:
+                continue
+            return_tres_dtypes += [ftype]
+            TUIs += [tui]
+        if len(TUIs)==0:
+            print('** NO TRESUsageIn data selected.')
+            return None
+        #
+        #if not numpy.prod([len(X)==len(TUI_min) for X in [TUI_ave, TUI_max, TUI_tot] if not X is None]):
+        if not numpy.prod([len(X)==len(TUIs[0]) for X in TUIs if not X is None]):
             print('** ERROR: Runtime exception; TRES Array lengths are not equal: {},{},{},{}'.format(*[len(x) for x in [TUI_min, TUI_ave, TUI_max, TUI_tot]]))
              # raise exception, or just return None?
             return None
@@ -471,21 +627,22 @@ class SACCT_data_handler(object):
         # energy: int
         cls = [ss.split('/')[1] if '/' in ss else ss for ss in tres_cols]
         #dtype_return = [(f'{cl}_{s}', int) for cl in cls for s in ('min', 'ave', 'max', 'tot')]
-        dtype_return = [(f'{cl}_{s}', int) for cl in ['gpuutil', 'gpumem', 'energy'] for s in ('min', 'ave', 'max', 'tot')]
-        #dtype_return += [(f'{cl}_{s}', int) for cl in ['gpumem'] for s in ('min', 'ave', 'max', 'tot')]
+        #dtype_return = [(f'{cl}_{s}', int) for cl in ['gpuutil', 'gpumem', 'energy'] for s in ('min', 'ave', 'max', 'tot')]
+        dtype_return = [(f'{cl}_{s}', int) for cl in ['gpuutil', 'gpumem', 'energy'] for s in return_tres_dtypes]
         #
         # now, create an output array, parse all the fields, populate the array.
-        gpu_data_array = numpy.zeros(len(TUI_min), dtype=dtype_return)
+        gpu_data_array = numpy.zeros(len(TUIs[0]), dtype=dtype_return)
         #
         # populate the array. Is there a pretty way to do this?
         # this will not be elegant or pretty, but we need to handle data exceptions, so we'll just use
         #. brute force.
 
-        for CL, cl in zip([TUI_min, TUI_ave, TUI_max, TUI_tot],
-                  ['min', 'ave', 'max', 'tot']):
+        # for CL, cl in zip([TUI_min, TUI_ave, TUI_max, TUI_tot],
+        #           ['min', 'ave', 'max', 'tot']):
+        for CL, cl in zip(TUIs, return_tres_dtypes):
             tres_data =[]
             #for k, rw in enumerate(SACCT_obj['TRESUsageInMin']):
-            for k,rw in enumerate(SACCT_obj[CL]):
+            for k,rw in enumerate(CL):
                 # We'll take the max or sum value of each of these quantities (max-max, max-ave, max-min)
                 quants = {'energy': [0], 'gpumem':[0], 'gpuutil':[0]}
                 #
@@ -493,14 +650,17 @@ class SACCT_data_handler(object):
                     #print('** ', d)
                     if rw.strip() == '':
                         continue
+                    if len(d.split('=')) < 2:
+                        continue
                     ky,vl = d.split('=')
                     if '/' in ky:
                         #print('*** ', ky)
                         ky = ky.split('/')[1]
                     #print(f'** {ky} :: {vl}')
                     if ky in quants.keys():
-                        quants[ky] += [hpc_lib.kmg_to_num(vl)]
+                        quants[ky] += [kmg_to_num(vl)]
                 #
+                #print('*** DEBUG quants: ', quants)
                 tres_data += [[numpy.sum(quants['energy']), numpy.max(quants['gpumem']), numpy.max(quants['gpuutil'])]]
             #
             tres_data = numpy.array(tres_data)
@@ -510,8 +670,123 @@ class SACCT_data_handler(object):
             gpu_data_array[f'gpuutil_{cl}'] = tres_data[:,2]
 
         return gpu_data_array
-
     #
+    #def GPU_efficiency(SACCT_obj=None, SINFO_obj=None, gpu_mem_col=None, gpu_util_col=None):
+    def GPU_efficiency(self, SINFO_obj=None, SACCT_obj=None,
+         do_mem_max=True, do_mem_tot=False, do_mem_ave=False, do_mem_min=False, do_sinfo=True):
+        '''
+        # Compute GPU utilization and memory efficiency.
+        # FUNCTIONAL NOTE: This function requires a SINFO_obj, which it can query itself, but will 
+        #.  be the wrong SINFO_obj() if run on a system different than the original SACCT system.
+        #. For now, we'll just accept the limitation, but an organizational re-think might be in order.
+        #
+        # Note that utilizatoin efficiency is already calculated, but it might be nice to
+        # return togetehr with memory efficiency.
+        # @SACCT_obj: A SACCT_obj, with the jobs data. This could probably be just the jobs_summary data.
+        # @SINFO_obj: A SINFO_obj, including the necessary partitions. We could generate this with,
+        # SINFO_obj(partition=','.join(numpy.unique(SACCT_obj['partition'])))
+        #
+        # TODO: add do_mem_max, etc. functionality. But later. it gets messy if we want to be able
+        #.  to restrict the number of columns. For now, let's just use _max and add to it as need be.
+        # @do_{max,min,tot,ave}: include column for gpu_mem_{min,ave,max,tot}.  
+        # TODO: Development plan:
+        #. return a rec array/ structured array with, [jobid, nodelist,gpuutil_max, gpumem_max, GPU_mem, GPU_eff]
+        # note that for multi-node jobs, the output will be longer than the input, unless we handle that --
+        # a statistical aggregation (max(), mean(), etc.), return multiple rows (as described), or return
+        # a broadened array -- so gpu_mem, GPU_eff, etc. return a vector. really, each value in that row is a
+        # vector, not a scalar. We'll need to see how multi-gpu and multi-node job data are recorded.
+        '''
+        #
+        if SACCT_obj is None:
+            SACCT_obj = self.jobs_summary
+        #
+        #print('** DEBUG: ', type(SINFO_obj), do_sinfo, (SINFO_obj is None and (not do_sinfo)))
+        #
+        # NOTE: We might include something like this into SACCT_obj(), to include node type data.
+        if SINFO_obj is None and do_sinfo:
+            partitions = numpy.unique(SACCT_obj['partition'])
+            SINFO_obj = hpc_lib.SINFO_obj(partition=','.join(partitions), sinfo_prams={'--Node':''}, Format_fields='node',
+                            verbose=False, do_sinfo=True)
+            #
+        elif SINFO_obj is None  and (not do_sinfo):
+            print(f'*** ** EXCEPTION: SINFO_obj not provided and/or do_sinfo = [{do_sinfo}]. Please provide a SINFO_obj or set do_sinfo=True')
+            return None
+        #
+        ix = (numpy.logical_and(SACCT_obj['NodeList'].astype(str) != '', SACCT_obj['NGPUs']>0) )
+        #
+        # don't use this any longer:
+        #return_cols =  ['JobID', 'NodeList', 'NNodes', 'NTasks', 'NCPUS', 'NGPUs', 'Elapsed',
+        #                    'gpuutil_min', 'gpuutil_ave', 'gpuutil_max', 'gpuutil_tot']
+        
+        #
+        ###
+        #print(f'** ** DEBUG: [{SACCT_obj["JobID"]}] ["NodeList"]:  {SACCT_obj["NodeList"]}')
+        #
+        # mean GPU mems:
+        gpu_mems = numpy.array([SINFO_obj.get_mean_gpu_mem(nodelist=nl) \
+                   for k,nl in enumerate( (SACCT_obj['NodeList'][ix]).astype(str) )])
+        #
+        # total GPU mems... for multi-node jobs, we can't get an explicit total, since we can't
+        #. necessarily know how many gpus or tasks are on a specific node. So 
+        #. either do an explicit aggregation (parent function for get_mean_gpu_mem() with a sum aggragation
+        #. function) or just multiply mean_mem by NGPUs, for the same outcome. Or we already have GPU_mem 
+        #. as an output; let's just leave computation to output side.
+        # 
+        #
+        # Skipping efficiencies; we'll just compute them on the flip-side.d
+        # gpu_effs = []
+        # new_dtypes = []
+        # for tf, cl in zip([do_mem_max, do_mem_tot, do_mem_ave, do_mem_min ], \
+        #       ['gpumem_max', 'gpumem_tot', 'gpumem_ave', 'gpumem_min']):
+        #     if tf:
+        #         # if we're doing this one, compute efficinecy, add it to a holding array,
+        #         #. add a the source col to return_array, add a new data type.
+        #         gpu_effs += [((SACCT_obj[cl][ix])/gpu_mems)]
+        #         #
+        #         return_cols += [cl]
+        #         # this should get the data type of the parent col and avoid the, 
+        #         #. you can't downgrade your variable type error. Alternatively and maybe
+        #         #. more directly the type should be something like, type(gpu_effs[-1][1-])
+        #         new_dtypes += [(f'{cl}_eff', float)]
+        #     #
+        #gpu_effs += [[num_to_kmg(x) for x in gpu_mems]]
+        #new_dtypes += [('GPU_mem', str)]
+        #
+        # Instantiate the base return array. This will include all the relevant fields and rows -- cols
+        #.  interesting to efficiency, rows that include GPU jobs.
+        #
+        # we don't always collect all the TRESUtilIn data, so be dynamic about the _min, _ave, etc. fields:
+        return_col_index = [c for c in ['JobID', 'NodeList', 'NNodes', 'NTasks', 'NCPUS', 'NGPUs', 'Elapsed',
+                           'gpuutil_min', 'gpuutil_ave', 'gpuutil_max', 'gpuutil_tot',\
+                           'gpumem_min', 'gpumem_ave', 'gpumem_max', 'gpumem_tot', 'energy_max']\
+                           if c in SACCT_obj.dtype.names
+                            ]
+        # return_array = SACCT_obj[ ['JobID', 'NodeList', 'NNodes', 'NTasks', 'NCPUS', 'NGPUs', 'Elapsed',
+        #                    'gpuutil_min', 'gpuutil_ave', 'gpuutil_max', 'gpuutil_tot',\
+        #                    'gpumem_min', 'gpumem_ave', 'gpumem_max', 'gpumem_tot', 'energy_max'] ][ix]
+        return_array = SACCT_obj[ return_col_index ][ix]
+        #
+        #
+        # Append efficiencies column (but we're not going to do this any longer)
+        # return_array = nrf.append_fields(SACCT_obj[return_cols][ix], [d[0] for d in new_dtypes], \
+        #       numpy.array(gpu_effs), dtypes=[d[1] for d in new_dtypes], \
+        #        usemask=False)
+        gpu_mems_str = [num_to_kmg(x) for x in gpu_mems]
+        return_array = nrf.append_fields(return_array, 'GPU_mem', gpu_mems_str,\
+         dtypes=f'S{max([len(s) for s in gpu_mems_str])}')
+        
+        return return_array
+
+        # return nrf.append_fields(SACCT_obj[['JobID', 'NodeList', 'NNodes', 'NTasks', 'NCPUS', 'NGPUs', 'Elapsed',
+        #                                     'gpuutil_min', 'gpuutil_ave', 'gpuutil_max', 'gpuutil_tot',\
+        #                                     'gpumem_min', 'gpumem_ave', 'gpumem_max', 'gpumem_tot', 'energy_max']], \
+        #                          'gpu_vram_mean',
+        # #
+        #                         numpy.array([SINFO_obj.get_mean_gpu_mem(nodelist=nl) \
+        #            for k,nl in enumerate(SACCT_obj['NodeList'])]), dtypes=float, usemask=False
+        #                        )
+
+    # 
     def compute_mpd_epoch_dt(self, test_col='Submit', test_index=0, yr_upper=3000, yr_lower=1000):
         #
         # catch zero-length data exception:
@@ -527,7 +802,8 @@ class SACCT_data_handler(object):
                 continue
             test_date = self.jobs_summary[test_col][test_index]
         if test_date is None:
-            test_date = dtm.datetime.now(pytz.timezone('UTC'))
+            #test_date = dtm.datetime.now(pytz.timezone('UTC'))
+            test_date = dtm.datetime.now(dtm.timezone.utc)
             #
         #
         if isinstance(test_date, dtm.datetime):
@@ -605,7 +881,18 @@ class SACCT_data_handler(object):
             #self.data = self.data_df.values.to_list()
         #
     #
-    def write_hdf5(self, h5out_file=None, append=False, meta_data=None):
+    def write_hdf5(self, h5out_file=None, append=False, meta_data=None, skip_cols=None, verbose=False):
+        # yoder 2026-08-03: TODO::
+        # add a list of jobs_sumamry cols to omit... or do we do that at the jobs_summary level? The idea is that we are now parsing TRESUsageIn (or something...) fields,
+        #   which are big long strings, so now our 180 day HDF5 goes from ~500GB to 10 TB or something insane. It is much more efficient to parse the data and reduce to integers, etc.
+        # but let's not save those strings.
+        #
+        verbose = verbose or self.verbose
+        #
+        if skip_cols is None:
+            #  or skip_cols == ''  # allow '' to indicate no skipped columns; None the default set.
+            skip_cols = self.skip_cols_h5
+        #
         h5out_file = h5out_file or self.h5out_file
         if h5out_file is None:
             h5out_file = 'sacct_writehdf5_output.h5'
@@ -622,7 +909,19 @@ class SACCT_data_handler(object):
         #
         # TODO: consider that we really don't need the computed data sets any longer. computing cpu_Usage, etc. is just not that hard to do. not hurting anything
         #  but not necessary either.
-        array_to_hdf5_dataset(input_array=self.jobs_summary, dataset_name='jobs_summary', output_fname=h5out_file, h5_mode='a')
+        #array_to_hdf5_dataset(input_array=self.jobs_summary, dataset_name='jobs_summary', output_fname=h5out_file, h5_mode='a')
+        js_cols = numpy.array([cl for cl in self.jobs_summary.dtype.names if not cl in skip_cols])
+        if verbose:
+            print(f'** dtype.names (w_h5): {self.jobs_summary.dtype.descr}')
+            print(f'** dtype js[js_cols]: {self.jobs_summary[js_cols].dtype.descr}')
+            print(f'** skip_cols: {skip_cols}')
+            print(f'** js_cols: {js_cols}')
+            print(f'** now, write jobs_summary')
+        #return None
+        array_to_hdf5_dataset(input_array=nrf.repack_fields(self.jobs_summary[js_cols]), dataset_name='jobs_summary', output_fname=h5out_file, h5_mode='a')
+
+        if verbose:
+            print(f'** Now write cpu_usage')
         array_to_hdf5_dataset(input_array=self.cpu_usage, dataset_name='cpu_usage', output_fname=h5out_file, h5_mode='a')
         array_to_hdf5_dataset(input_array=self.weekly_hours, dataset_name='weekly_hours', output_fname=h5out_file, h5_mode='a')
         array_to_hdf5_dataset(input_array=self.daily_hours, dataset_name='daily_hours', output_fname=h5out_file, h5_mode='a')
@@ -662,7 +961,21 @@ class SACCT_data_handler(object):
             print('*** calc_jobs_summary: with prams: len(data)={}, verbose={}, n_cpu={}, step_size={}'.format(len(data), verbose, n_cpu, step_size))
         #
         # NOTE: moved this out of Class to facilitate more memory efficient MPP.
-        return calc_jobs_summary(data=data, verbose=verbose, n_cpu=n_cpu, step_size=step_size)
+        jobs_summary = calc_jobs_summary(data=data, verbose=verbose, n_cpu=n_cpu, step_size=step_size)
+        #
+        if verbose:
+            print(f'** DEBUG JS_cols: {jobs_summary.dtype.names}')
+        # 2026-07-27: add TRESUsageIn calc:
+        tres_data = self.get_TRESUsageIn_data(jobs_summary=jobs_summary, TUI_min=None, TUI_ave=None, TUI_max=None, TUI_tot=None)
+        #
+        # we can't merge these directly, because they include 'O' string-like types. We can "fix" the dtypes,
+        #. add cols one at a time, other hard things, or just use pandas.
+        df1 = pandas.DataFrame(jobs_summary)
+        df2 = pandas.DataFrame(tres_data)
+        jobs_summary=pandas.concat([df1, df2], axis=1).to_records(index=False)
+        #
+        #return calc_jobs_summary(data=data, verbose=verbose, n_cpu=n_cpu, step_size=step_size)
+        return jobs_summary
         #
     # GIT NOTE: deleted the depricated function calc_jobs_summary_depricated(self,...) which is the in-class (logic included...) version of
     #  calc_jobs_summary()
@@ -761,9 +1074,16 @@ class SACCT_data_handler(object):
         #
     #@numba.jit
     def process_row(self, rw, headers=None, RH=None, delim=None):
+        # Processes a row of raw SACCT data. Applies transformation functions,
+        #. computes JobID_parent, etc. Separated out so we can use multiprocessing.
+        #. argualy, multiprocessing was a bad design idea, as it adds complication,
+        #. but at the time of original development, it was necessary due to very slow
+        #  compute times on the Mazama HPC.
+        #
         # use this with MPP processing:
-        # ... but TODO: it looks like this is 1) inefficient and 2) breaks with large data inputs because I think it pickles the entire
-        #  class object... so we need to move the MPP object out of class.
+        # ... but TODO: as implied above, it's a pain in the **** to follow and
+        #. maintain. Also, main computation moved off-Class() so that the function
+        #. can be picked without copying the entire Class() instance.
         #
         # get rid of spaces. Values like State="CANCELED by 12345" seem to generate errors under some
         #   circumstances?
@@ -775,10 +1095,9 @@ class SACCT_data_handler(object):
             delim = self.delim
         # use this for MPP processing:
         rws = rw.split(delim)
-        #print('*** DEBUG lens: ', len(rws), len(headers))
-        #return [None if vl=='' else self.types_dict.get(col,str)(vl)
-        #            for k,(col,vl) in enumerate(zip(self.headers, rw.split(self.delim)[:-1]))]
-        # NOTE: last entry in the row is JobID_parent.
+        # NOTE: last entry in the row is JobID_parent; we skip that below (but maybe should keep it?)
+        #. and it looks like we append JobID_parent after we generate the SACCT query string from --format, etc.
+        #. so it should always be the last entry.
         #
         # DEBUG:
 #        print('*** rw: ', rw)
@@ -786,21 +1105,29 @@ class SACCT_data_handler(object):
 #        print('*** RH: ', RH)
         #
         try:
-            return [None if vl=='' else self.types_dict.get(col,str)(vl)
-                    for k,(col,vl) in enumerate(zip(headers, rws[:-1]))] + [rws[RH['JobID']].split('.')[0]]
-        except:
-            print('*** EXCEPTION! with row: ', rw)
+            # 2026-08-28 yoder: Fixing the JobID_parent formula to account for
+            # HETJOB configs, 
+            #. {job_id}+{het_group}.{step}
+            #  this is not necessarily wrong; hetjobs are treated by SLURM as
+            #. separate jobs, so it depends on what we really want to count.
+            #. So let's add a second splitter. does not look like we are saving the
+            #. steps.
+            # return [None if vl=='' else self.types_dict.get(col,str)(vl)
+            #         for k,(col,vl) in enumerate(zip(headers, rws[:-1]))] + [rws[RH['JobID']].split('.')[0]]
+           return [None if vl=='' else self.types_dict.get(col,str)(vl)
+                    for k,(col,vl) in enumerate(zip(headers, rws[:-1]))] + \
+                    [self.parent_job_id(rws[RH['JobID']])]
+             
+        except Exception as e:
+            print(f'*** EXCEPTION! with row: {rw}')
+            print(f'*** Exception: {e}')
             print('*** HEADERS: ', headers)
             print('*** RH: ', RH)
             raise Exception()
     #
-    # GIT Note: Deleting the depricated get_cpu_hours_2() function here. It can be recovered from commits earlier than
-    #  31 Aug 2020.
-    #
-    # GIT Note: Deleting depricated get_cpu_hours_depricated(). It can be restored from the current commit on 21 Sept 2020:
-    # commit 44d9c5285324859d55c7878b6d0f13bbe6576be1 (HEAD -> parallel_summary, origin/parallel_summary)
-    # Author: Mark Yoder <mark.yoder@gmail.com>
-    #Date:   Mon Sep 21 17:29:08 2020 -0700
+    def parent_job_id(self, job_ID):
+        return job_ID.split('.')[0].split('+')[0]
+
     def get_cpu_hours(self, n_points=10000, bin_size=7., IX=None, t_min=None, t_max=None, jobs_summary=None, verbose=False,
                      n_cpu=None, step_size=1000):
         '''
@@ -935,13 +1262,25 @@ class SACCT_data_handler(object):
 #         return self.get_active_cpus_layer_cake(**prams)
         
     def get_active_cpus_layer_cake(self, jobs_summary=None, layer_field='Partition', cpu_col='NCPUS', layers=None, n_points=5000, bin_size=None, t_min=None, t_max=None, t_now=None, n_cpu=None, verbose=False, mpp_chunksize=10000, nan_to=0., NCPUs=None):
+        #
+        # TODO: add top_N option. see get_pie_slices().
+        #  but note that this will be much more difficult for this function. We have to first calc the pie_slices() values, to get a sorted list. The trick would then be to use where() indices, so we can
+        #. collect the indices of all the named layers, to be excluded from the 'others', ie ix_named = [where(rw[layer_field]==c) for c in unique_layer_fields] OTHERS = SACCT_obj[~ix_named] .
+        #  The first part is tuned so that it generates a list of indices, [0, 10, 28, 29, 47, ...,k]
+        # Alternatively, of course, we could just generate all the layers, then only plot the ones with the N greatest integrals. but that is wasteful on this end, then actually complex on the plotting
+        #. end.
+        #
         # (n_points=5000, bin_size=None, t_min=None, t_max=None, t_now=None, n_cpu=None, jobs_summary=None, verbose=None, mpp_chunksize=10000, nan_to=0.
         if jobs_summary is None:
             jobs_summary = self.jobs_summary
         #jobs_summary = jobs_summary[jobs_summary[cpu_col]>0]
         #
-        if NCPUs is None or NCPUs=='':
+        if NCPUs is None or (isinstance(NCPUs, str) and NCPUs=='')\
+            or (isinstance(NCPUs, (pandas.Series, pandas.DataFrame)) and NCPUs.empty):
             NCPUs = jobs_summary[cpu_col]
+
+        #if NCPUs is None or NCPUs=='':
+        #    NCPUs = jobs_summary[cpu_col]
         #
         if t_now is None:
             t_now = mpd.date2num(dtm.datetime.now() )
@@ -966,6 +1305,7 @@ class SACCT_data_handler(object):
         dtype_jobs = dtype_cpuh
         #
         for j, ky in enumerate(layers.keys()):
+            # TODO: Re: 
             # TODO: better to handle b'' vs '' via ix.astype(str), or similar approach.
             ix = jobs_summary[layer_field] == (ky.encode() if hasattr(jobs_summary[layer_field][0], 'decode') else ky)
             XX = self.active_jobs_cpu(n_points=n_points, bin_size=bin_size, t_min=t_min, t_max=t_max, t_now=t_now, n_cpu=n_cpu,
@@ -1066,7 +1406,7 @@ class SACCT_data_handler(object):
     ####
     # GPU Layer Cake and Pie Functions
     #####################
-    def report_activecpus_pie_and_CDF(self, group_by='Group', agpu_layer_cake=None, jobs_summary=None, ave_len_days=5., qs=[.5, .75, .9], n_points=5000, bin_size=None, fg=None, ax1=None, ax2=None, ax3=None, ax4=None, NCPUS=None,cpu_lbl='CPUs'):
+    def report_activecpus_pie_and_CDF(self, group_by='Group', agpu_layer_cake=None, jobs_summary=None, ave_len_days=5., qs=[.5, .75, .9], n_points=5000, bin_size=None, fg=None, ax1=None, ax2=None, ax3=None, ax4=None, NCPUS=None,cpu_lbl='CPUs', top_N=10):
         '''
         #  Inputs:
         #   @group_by: column name for grouping
@@ -1115,7 +1455,7 @@ class SACCT_data_handler(object):
         #
         # Pies:
         pi_cpu = get_pie_slices(sum_data=jobs_summary['Elapsed']*NCPUS*24.,
-                                 slice_data=self[group_by])
+                                 slice_data=self[group_by], top_N=top_N)
         pi_cpu_lbls = pi_cpu['name'].astype(str)
         pi_cpu_vls  = pi_cpu['value'].astype(str)
         ax1.pie(pi_cpu_vls, labels=pi_cpu_lbls)
@@ -1542,7 +1882,7 @@ class SACCT_data_handler(object):
     def report_activecpus_jobs_layercake_and_CDFs(self, group_by='Group', cpu_col='NCPUS',
      acpu_layer_cake=None, jobs_summary=None, ave_len_days=5., ave_N_layers=1,
       qs=[.5, .75, .9], n_points=5000, bin_size=None, fg=None, ax1=None, ax2=None,
-       ax3=None, ax4=None, trendline=True, cpu_max=None):
+       ax3=None, ax4=None, trendline=True, cpu_max=None, cpu_lbl_str='CPUs'):
         '''
         #  Inputs:
         #   @group_by: column name for grouping
@@ -1634,7 +1974,7 @@ class SACCT_data_handler(object):
         hh_cpus = ax3.hist(z_cpu, bins=100, cumulative=True, density=True, histtype='step', lw=3.)
         for x,y in zip(qs_cpus, qs):
             #
-            lbl = f'{y*100.}th %: {x:.0f} cpus' 
+            lbl = f'{y*100.}th %: {x:.0f} total {cpu_lbl_str}' 
             if not cpu_max is None and cpu_max>x:
                 lbl = f'{lbl} ({100.* x/cpu_max:.0f} %)'
             ax3.plot([0., x, x], [y, y, 0.], ls='--', lw=2., label=lbl )
@@ -1644,16 +1984,12 @@ class SACCT_data_handler(object):
             #
             lbl = f'{y*100.}th %: {x:.0f} jobs' 
             if not cpu_max is None and cpu_max>x:
-                lbl = f'{lbl} ({100.* x/cpu_max:.0f} %)'
+                lbl = f'{lbl} '
+            # ({100.* x/cpu_max:.0f} %)
             ax4.plot([0., x, x], [y, y, 0.], ls='--', lw=3., label=lbl )
         #
         for ax in (ax1, ax2, ax3, ax4):
             ax.legend(loc=0)
-        #
-        # TODO: return some form of (fg, qs_cpus, qs_jobs).
-        #. look at NamedTuples, dataclass.dataclass, and namedtouples
-        # https://stackoverflow.com/questions/35988/c-like-structures-in-python
-        # can I nest the declaration?
         #
         @dataclasses.dataclass
         class REP:
@@ -1947,7 +2283,7 @@ class SACCT_data_handler(object):
         #
         ax1.set_xlim(-1, 30)
         #
-        fg.suptitle('Compute Volume $(N_{cpu} \cdot \Delta t)$', size=16)
+        fg.suptitle(r'Compute Volume $(N_{cpu} \cdot \Delta t)$', size=16)
         ax1.set_ylabel('PDF', size=16)
         ax2.set_ylabel('CDF', size=16)
         ax2.set_xlabel('Nodes ($N_{nodes}$)', size=16)
@@ -1981,6 +2317,8 @@ class SACCT_data_handler(object):
         unique_ntasks = numpy.unique((SACCT_obj['NTasks']))
         tasks_hours_dist = numpy.zeros(len(unique_ntasks), dtype=[('NTasks', '<i8'),
                                                                         ('hours', '<f8'), ('totalcpu', '<f8')])
+        # TODO: explicitly cast unique_ntasks as NTasks datatype. we get a warning about an illegal cast; probalby different int-like types?
+        #. maybe unique.ntasks.astype(tasks_Hours_dist['NTasks'].dtype) ?
         tasks_hours_dist['NTasks'] = unique_ntasks
         # Ok... This looks dumb, but I'm not sure it is. We want CDFs of CPUs*Hours for uniqe values of NCPUS, NNodes,
         # NTASKS. So there is a way to do this like a regular CDF, by sorting, but we still end up with an extra axis
@@ -2037,7 +2375,7 @@ class SACCT_data_handler(object):
         ks = Y.searchsorted(quants_ncpus)
         #
         ax.set_xlabel('NCPUs', size=16)
-        ax.set_ylabel('$CPUs \cdot hours$', size=16)
+        ax.set_ylabel(r'$CPUs \cdot hours$', size=16)
         for k,(j,y) in enumerate(zip(Y.searchsorted(quants_ncpus), quants_ncpus)):
             x = numpy.mean(X[j-1:j+1])
             quants_ncpus_x[k] = x
@@ -2119,22 +2457,36 @@ class SACCT_data_handler(object):
          NTasks_one, NNodes_one, NCPUS_one, total_cpu_hours, fg)
 
 
-
-
+# What I wish I'd named it and always search for...
+# class SACCT_obj_data_direct
 class SACCT_data_direct(SACCT_data_handler):
     # 3 Oct 2022 yoder: skip Jobname; we wrestled a few hours with this because somebody decided
     #   it was a good idea to put a "|" in their jobname. Not much value in Jobname, it's user defined (and so
     #   unreliable), and expensive to store.
     # , 'Jobname'
+    #  8 Oct 2026: Addint the TRESUsage and nodelist fields are killing is WRT memory. Instead of requiring a few GB
+    #. to load a SACCT_obj, a large partition eg NORMAL blows up to >100 GB, and very unpredictably.
+    #  Those fields are presently only there to facilitate GPU usage and VRAM usage, so let's
+    # pull them out and process GPU_efficiency separately. At very least, it will be a shorter list.
+    # we will probably need to be smarter about how we read the fields and maybe process directly
+    #. into HDF5, to manage memory, that or read only one large field at a time.
     format_list_default = ['User', 'Group', 'GID', 'Account', 'JobID', 'JobName', 'JobIDRaw', 'partition', 'state', 'time', 'ncpus', 'ReqMem',
                'nnodes', 'Submit', 'Eligible', 'start', 'end', 'elapsed', 'SystemCPU', 'UserCPU',
                'TotalCPU', 'NTasks', 'CPUTimeRaw', 'Suspended', 'ReqTRES', 'AllocTRES', 'MaxRSS', 'AveRSS', 'AveVMsize', 'MaxVMsize',
-               'MaxDiskWrite', 'MaxDiskRead', 'AveDiskWrite', 'AveDiskRead','TRESUsageInMin%100', 
-               'TRESUsageInAve%100', 'TRESUsageInMax%100', 'TRESUsageInTot%100']
-    def __init__(self, group=None, partition=None, delim='|', start_date=None, end_date=None, more_options=[], delta_t_days=10, default_catalog_length=180,
+               'MaxDiskWrite', 'MaxDiskRead', 'AveDiskWrite', 'AveDiskRead']
+               #, 'TRESUsageInMax%100', 'TRESUsageInTot%100', 'nodelist%250']
+    # 'TRESUsageInMin%100', 'TRESUsageInAve%100',
+    def __init__(self, group=None, partition=None, delim='|', start_date=None, end_date=None, more_options=[],subquery_days=10, default_catalog_length=180,
         format_list=None, n_cpu=None, types_dict=None, verbose=0, chunk_size=1000,
-        h5out_file=None, keep_raw_data=False, raw_output_file=None, n_points_usage=1000,
+        h5out_file=None, keep_raw_data=False, raw_output_file=None, n_points_usage=1000, add_format_list=None,
         **kwargs):
+        '''
+        # @subquery_days: break up input into subquery_days chunks, to comply with SLURM limits. We have a 30 day limit, I believe 
+        #  imposed specifically for Sherlock; then SLURM imposes a 3GB limit to SACCT queries. Note that <7 days might run into 
+        #. complications due to the 7 day job limit? but it should not since this phase just cobbles together a bunch of SACCT queries
+        #. into one big table. Note also that this problem is laregly due to the new TRES queries. We might need to limit those
+        #. (eg. only query Max, Tot, not also Ave, Min, to make queries more reliable 
+        '''
         #
         # TODO: this is a mess. I think it needs to be a bit nominally sloppier, then cleaner -- so maybe read the first block,
         #  characterize the data, then process the rest of the elements, or read the data (in parallel), then process in parallel.
@@ -2152,6 +2504,9 @@ class SACCT_data_direct(SACCT_data_handler):
             types_dict=self.default_types_dict
         #
         format_list = format_list or self.format_list_default
+        # yoder, 9 Oct 2026:
+        if not add_format_list is None:
+            format_list += add_format_list
         format_string = ','.join(format_list)
         #
         n_cpu = n_cpu or min(6, mpp.cpu_count() )
@@ -2162,11 +2517,11 @@ class SACCT_data_direct(SACCT_data_handler):
             options += [('partition', partition)]
         #
         try:
-            delta_t_days=int(delta_t_days)
+            subquery_days=int(subquery_days)
         except:
-            delta_t_days=30
+            subquery_days=10
             if verbose:
-                print('** Warning: delta_t_days input not valid. set to default value={}'.format(delta_t_days))
+                print('** Warning: subquery_days input not valid. set to default value={}'.format(subquery_days))
             #
         #
         options += [('delimiter', '"{}"'.format(delim))]
@@ -2193,16 +2548,23 @@ class SACCT_data_direct(SACCT_data_handler):
             start_date = str2date(start_date)
         if isinstance(end_date, str):
             end_date = str2date(end_date)
-        start_date = start_date.replace(tzinfo=pytz.UTC)
-        end_date   = end_date.replace(tzinfo=pytz.UTC)
         #
+        # fix for python@3.12. Should also work for @3.9
+        # Using pytz is prone to near 60/0 errors and not supported in python@>3.12 (or so...)
+        #start_date = start_date.replace(tzinfo=pytz.UTC)
+        #end_date   = end_date.replace(tzinfo=pytz.UTC)
+        # this is also "correct", but considered less direct:
+        #start_date = start_date.replace(tzinfo=zoneinfo.ZoneInfo("UTC"))
+        start_date = start_date.replace(tzinfo=dtm.timezone.utc)
+        end_date   = end_date.replace(tzinfo=dtm.timezone.utc)
+
         print('*** ', start_date, type(start_date), end_date, type(end_date))
         # end process start_/end_date
         ###############
         #
-        start_end_times = [(start_date, min(start_date + dtm.timedelta(days=delta_t_days), end_date))]
+        start_end_times = [(start_date, min(start_date + dtm.timedelta(days=subquery_days), end_date))]
         while start_end_times[-1][1] < end_date:
-            start_end_times += [[start_end_times[-1][1], min(start_end_times[-1][1] + dtm.timedelta(days=delta_t_days), end_date) ]]
+            start_end_times += [[start_end_times[-1][1], min(start_end_times[-1][1] + dtm.timedelta(days=subquery_days), end_date) ]]
         #
         self.start_end_times = start_end_times
         ##########################
@@ -2619,8 +2981,7 @@ class SQUEUE_obj(object):
         #. or maybe we do that in applications, since it will make for a messy array.
         #. - tres_alloc will be like "cpu=32,mem=16G,node=1,billing=36"
         #. - for nodelist: 
-        #.     1) find "-" and translate name_[1-5] to ==> name_[1,2,3,4,5]
-        #.     2) then find [ and transform to ==> name_1, name_2, ...
+        #.     see nodelist_parser.py
         #
         # put the initial squeue output into a DF:
         if verbose:
@@ -2946,7 +3307,7 @@ class SACCT_groups_analyzer_report(object):
     def __init__(self, Short_title='HPC Analytics', Full_title='HPC Analitics Breakdown for Mazama',
                  out_path='output/HPC_analytics', tex_filename='HPC_analytics.tex', groups=None,
                  add_all_groups=True, n_points_wkly_hrs=500, fig_size=(10,8),
-                 fig_width='.8', qs=[.45, .5, .55], SACCT_obj=None, max_rws=None, group_exclusions=group_exclusions ):
+                 fig_width='.8', qs=[.45, .5, .55], SACCT_obj=None, max_rws=None, group_exclusions=None):
         #
         self.__dict__.update({key:val for key,val in locals().items() if not key in ('self', '__class__')})
         #print('*** DEBUG: __init__: {}'.format(self.out_path))
@@ -3012,8 +3373,8 @@ class SACCT_groups_analyzer_report(object):
                 print('*** DEBUG: group: {}'.format(ky))
             #
             # tex corrected group name:
-            grp_tex = ky.replace('_', '\_')
-            grp_tex = grp_tex.replace('\\_', '\_')
+            grp_tex = ky.replace('_', r'\_')
+            grp_tex = grp_tex.replace(r'\\_', r'\_')
             #
             ix = numpy.where([s in usrs for s in SACCT_obj.jobs_summary['User'] ])
             #
@@ -3180,8 +3541,8 @@ class SACCT_groups_analyzer_report_handler(object):
         ###################################
         #
         # tex corrected group name:
-        group_name_tex = group_name.replace('_', '\_')
-        group_name_tex = group_name_tex.replace('\\_', '\_')
+        group_name_tex = group_name.replace('_', r'\_')
+        group_name_tex = group_name_tex.replace(r'\\_', r'\_')
         #
         # make figures and add slides:
         activity_figname       = '{}_activity_ts.png'.format(group_name)
@@ -3410,38 +3771,42 @@ def get_group_users(user_id):
     return S
 #
 #
-def get_resercher_groups_dict():
-    '''
-    # get research groups and members, for Mazama. This will (probably) not work correctly on Sherloc, and in any case, there are better
-    #  ways to do this on Sherlock.
-    '''
-    # TODO: constraints for this? I think this was developed for Mazama. For Sherlock, we might need some secodary groups, or
-    #  some other constraint.
-    sp_command = 'getent group'
-    #
-    sp = subprocess.run(shlex.split(sp_command), shell=False, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    #
-    sp_out = {}
-    for rw in sp.stdout.decode().split('\n'):
-        rws = rw.split(':')
-        if len(rws)<4:
-            continue
-        #
-        if rws[1]!="*":
-            continue
-        #
-        usrs = rws[3].split(',')
-        if len(usrs)==0:
-            continue
-        #
-        for u in user_exclusions:
-            while u in usrs:
-                usrs.remove(u)
-            #
-        #
-        sp_out[rws[0]] = usrs
-    #
-    return sp_out
+# 2026-10-02 yoder:
+# DEPRECATION
+#. This is old code from Mazama. Mazama is no more, so let's get rid of it. First, we'll comment away; then delete next time
+#. we look into it.
+# def get_resercher_groups_dict():
+#     '''
+#     # get research groups and members, for Mazama. This will (probably) not work correctly on Sherlock, and in any case, there are better
+#     #  ways to do this on Sherlock.
+#     '''
+#     # TODO: constraints for this? I think this was developed for Mazama. For Sherlock, we might need some secodary groups, or
+#     #  some other constraint.
+#     sp_command = 'getent group'
+#     #
+#     sp = subprocess.run(shlex.split(sp_command), shell=False, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+#     #
+#     sp_out = {}
+#     for rw in sp.stdout.decode().split('\n'):
+#         rws = rw.split(':')
+#         if len(rws)<4:
+#             continue
+#         #
+#         if rws[1]!="*":
+#             continue
+#         #
+#         usrs = rws[3].split(',')
+#         if len(usrs)==0:
+#             continue
+#         #
+#         for u in user_exclusions:
+#             while u in usrs:
+#                 usrs.remove(u)
+#             #
+#         #
+#         sp_out[rws[0]] = usrs
+#     #
+#     return sp_out
 #
 def get_PI_groups_from_groups(groups='sh_s-ees', user_list=[]):
     '''
@@ -3450,6 +3815,9 @@ def get_PI_groups_from_groups(groups='sh_s-ees', user_list=[]):
     # @groups: a linux group id (or list of)
     # @user_list: Optional. List of user IDs.
     # the two lists will be added together.
+    #
+    # TODO: I dont' think we use this any longer either. Even if we do, we might do better to look at sh_o-serc (serc membership)
+    #. group, not sh_s-ees.
     '''
     #
     #
@@ -3572,8 +3940,12 @@ def process_sacct_row(rw, delim='\t', headers=None, types_dict={}, RH={}):
     rws = rw.split(delim)
     #return [None if vl=='' else self.types_dict.get(col,str)(vl)
     #            for k,(col,vl) in enumerate(zip(self.headers, rw.split(self.delim)[:-1]))]
+    # split also on het_job, "+", use parent_job_id()
+
+    # return [None if vl=='' else types_dict.get(col,str)(vl)
+    #             for k,(col,vl) in enumerate(zip(headers, rws[:-1]))] + [rws[RH['JobID']].split('.')[0]]
     return [None if vl=='' else types_dict.get(col,str)(vl)
-                for k,(col,vl) in enumerate(zip(headers, rws[:-1]))] + [rws[RH['JobID']].split('.')[0]]
+                for k,(col,vl) in enumerate(zip(headers, rws[:-1]))] + [parent_job_id(rws[RH['JobID']])]
 #
 #@numba.jit
 def get_modulus_stats(X,Y, a_mult=1., a_mod=1., qs=numpy.array([.5, .75, .95])):
@@ -3623,12 +3995,14 @@ def array_to_hdf5_dataset(input_array, dataset_name, output_fname='outfile.h5', 
     #
     '''
     #
-    # need to handle if dtype, but for now just assume (or change this function to assume):
+    # need to handle some special dtypes...:
     new_dtype = []
     for nm, tp in input_array.dtype.descr:
+        #print(f'*** DEBUG nm, tp: {nm}, {tp}')
         new_type = tp
         #  or tp.startswith('|S') ??
         if tp == '|O':
+            #
             #print('*** converting: [{}], {}, {} '.format(nm, tp, input_array[nm][0:20]) )
             new_type = 'S{}'.format(numpy.max([len(fix_to_ascii(str(s))) for s in input_array[nm] ]) )
         #
@@ -3659,10 +4033,12 @@ def array_to_hdf5_dataset(input_array, dataset_name, output_fname='outfile.h5', 
                             dtype=new_dtype)
         #
         if verbose:
-            print('*** DEBUG: dataset created; update data.')
+            print('*** DEBUG: dataset template created; update data.')
+            print(f'*** DEBUG: dtype:: {ds.dtype.descr}')
         #for k,cl in enumerate(input_array.dtype.names):
         for k, (cl, tp) in enumerate(ds.dtype.descr):
-            print('*** DEBUG: updating column [{}], type={}'.format(cl, tp))
+            if verbose or True:
+                print('*** DEBUG: updating column [{}], type={}'.format(cl, tp))
             #if tp.startswith('S'):
             if isinstance(tp, tuple):
                 # probably a string-like type, or maybe a blob or something.
@@ -3688,6 +4064,8 @@ def fix_to_ascii(s):
         return ''
     if isinstance(s,bytes):
         s = s.decode()
+    if not isinstance(s, str):
+        s = str(s)
     #
     # I think we want this to break if it's not a string, so let's hold tight for now...
     #s = str(s)
@@ -3727,7 +4105,25 @@ def aggregate_handler(x=None, type_in=numpy.float64, type_out=float, f=numpy.nan
     if numpy.isnan(agg):
         agg = None
     return agg
-    
+
+def parse_nodelists(nl):
+    '''
+    # NOTE: this works as (probably) intended, eg:
+    # print('*   *: ', hpc_lib.parse_nodelists(SACCT_obj['NodeList'][0:5]))
+    # >> *   *:  sh03-14n07,sh04-09n01,sh04-11n32,None_assigned
+    '''
+    if isinstance(nl, str):
+        nl = [nl]
+    # unique list of full nodenames
+    #return ','.join(hpc_nlp.expand_nodelist_column(x, unique=True))
+    unique_nodes = hpc_nlp.expand_nodelist_column(nl, unique=True)
+    #
+    # now, return a compressed list:
+    return hpc_nlp.compress_nodelist(unique_nodes)
+
+def nodelist_aggregator(nodelist_str):
+    return numpy.unique(x).astype(str)[0]
+
 def calc_jobs_summary(data=None, verbose=0, n_cpu=None, step_size=1000):
     '''
     # compute jobs summary from (raw)data
@@ -3756,6 +4152,7 @@ def calc_jobs_summary(data=None, verbose=0, n_cpu=None, step_size=1000):
 #        # or:
 #        #dtype_dict = {ky:val for ky,vl in data.dtype}
     #
+    # *** FORMAT for js_col_F:
     # array of input_col, output_col, function to handle updates to jobs_summary array.
 #   # js_col_f = [({output_col_name}, {input_col_name}, function), ... ]
     # NOTE: the "numpy.nanmax(x).astype(int)" looks excessive (why not just int() ), but int() seems to break when nan
@@ -3764,7 +4161,7 @@ def calc_jobs_summary(data=None, verbose=0, n_cpu=None, step_size=1000):
     #. that problem by running on a small (1...) pool().
     #
     # 2026-07-24 yoder:
-    #. Add GPUmem and GPUutil columns. These will parse the TRESUtilIn{} columns. Two approaches:
+    #. Add GPUmem and GPUutil columns. These will parse the TRESUsageIn{} columns. Two approaches:
     #.  1) like NGPUs: add a aggregator + parser function for each column. This will nominally be compute-
     #.   inefficient, since it will -- I think, need to parse the field-vector for every value we want to
     #.   extract.
@@ -3772,41 +4169,59 @@ def calc_jobs_summary(data=None, verbose=0, n_cpu=None, step_size=1000):
     #.    or just add parsing functions -- like believe we did originally for GPUs.
     # LOTS of problems handling small data sets! See NTASKS handler. We will probably nedd to do something like that for
     #. all fields?
+    #
+    # [[output_col, input_col, function], ...]
+    # NOTE, eg. jobs_summary['NGPUS'] is derived from 'AllocTRES', so there can be a one-to-many mapping of 
+    #. src_col ->> dest_col. Note also this suggests we do the GPU-analytics more efficiently by having multiple
+    #. entries for the varios GPUmem, GPUutil mapping to the source col. TRESUsageIn*. Unfortunately -- as it is, we
+    #. still have memory and SLURM download limitation issues -- this array method will make a copy of the input col,
+    # for processing, and it makes the SLURM query output largeer than SLURM will allow.
+    # Really this whole process needs to be rewritten and 1) simplified, 2) change the date-range sub-querying to
+    #.  job-id sub-lists (so first get a list of unique jobIDs, then subquery by list of jobIDs)
     js_col_f = [('End',       'End', lambda x: float(numpy.nanmax(numpy.float64(x))) ),\
                 ('Start',     'Start', lambda x: float(numpy.nanmax(numpy.float64(x))) ),\
                 #('NCPUS',     'NCPUS', lambda x: int(numpy.nanmax(x)) ),\
                 ('NCPUS',     'NCPUS', lambda x: numpy.nanmax(numpy.int64(x)).astype(int) ),\
                 ('NNodes',    'NNodes', lambda x: int(numpy.nanmax(numpy.int64(x))) ),\
                 ('NTasks',    'NTasks', lambda x: aggregate_handler(x, numpy.float64, int, numpy.nanmax) ),\
-                ('MaxRSS',    'MaxRSS', lambda x: float(numpy.nanmax(numpy.float64(x))) ),
-                ('AveRSS',    'AveRSS', lambda x: float(numpy.nanmax(numpy.float64(x))) ),
-                ('MaxVMSize', 'MaxVMSize', lambda x: float(numpy.nanmax(numpy.float64(x)))),
-                ('AveVMSize', 'AveVMSize', lambda x: float(numpy.nanmax(numpy.float64(x)))),
-                ('MaxDiskWrite', 'MaxDiskWrite', lambda x: float(numpy.nanmax(numpy.float64(x))) ),
-                ('AveDiskWrite', 'AveDiskWrite', lambda x: float(numpy.nanmax(numpy.float64(x))) ),
-                ('MaxDiskRead',  'MaxDiskRead', lambda x: float(numpy.nanmax(numpy.float64(x))) ),
-                ('AveDiskRead',  'AveDiskRead', lambda x: float(numpy.nanmax(numpy.float64(x))) ),
-                ('NGPUs', 'AllocTRES', lambda x: int(numpy.nanmax(get_NGPUs(x))) ),
-                ('TRESUsageInMin', 'TRESUsageInMin', lambda x: ','.join([s for s in x if not s is None]) ),
-                ('TRESUsageInAve', 'TRESUsageInAve', lambda x: ','.join([s for s in x if not s is None]) ),
-                ('TRESUsageInMax', 'TRESUsageInMax', lambda x: ','.join([s for s in x if not s is None]) ),
-                ('TRESUsageInTot', 'TRESUsageInTot', lambda x: ','.join([s for s in x if not s is None]) )
+                ('MaxRSS',    'MaxRSS', lambda x: float(numpy.nanmax(numpy.float64(x))) ),\
+                ('AveRSS',    'AveRSS', lambda x: float(numpy.nanmax(numpy.float64(x))) ),\
+                ('MaxVMSize', 'MaxVMSize', lambda x: float(numpy.nanmax(numpy.float64(x)))),\
+                ('AveVMSize', 'AveVMSize', lambda x: float(numpy.nanmax(numpy.float64(x)))),\
+                ('MaxDiskWrite', 'MaxDiskWrite', lambda x: float(numpy.nanmax(numpy.float64(x))) ),\
+                ('AveDiskWrite', 'AveDiskWrite', lambda x: float(numpy.nanmax(numpy.float64(x))) ),\
+                ('MaxDiskRead',  'MaxDiskRead', lambda x: float(numpy.nanmax(numpy.float64(x))) ),\
+                ('AveDiskRead',  'AveDiskRead', lambda x: float(numpy.nanmax(numpy.float64(x))) ),\
+                ('NGPUs', 'AllocTRES', lambda x: int(numpy.nanmax(get_NGPUs(x))) ),\
+                ('TRESUsageInMin', 'TRESUsageInMin', lambda x: ','.join([str(s) if not str(s)=='nan' else '' for s in x if not s is None]) ),\
+                ('TRESUsageInAve', 'TRESUsageInAve', lambda x: ','.join([str(s) if not str(s)=='nan' else '' for s in x if not s is None]) ),\
+                ('TRESUsageInMax', 'TRESUsageInMax', lambda x: ','.join([str(s) if not str(s)=='nan' else '' for s in x if not s is None]) ),\
+                ('TRESUsageInTot', 'TRESUsageInTot', lambda x: ','.join([str(s) if not str(s)=='nan' else '' for s in x if not s is None]) ),\
+                ('NodeList', 'NodeList',lambda x: parse_nodelists(x) )
                 ]
+    # 2026-10-02 yoder: make TRESUsageIn* optional; when we include these fields, the memory requirement explodes.
+    #for cl in ['TRESUsageInMin', 'TRESUsageInAve', 'TRESUsageInMax', 'TRESUsageInTot']:
+    #    if not cl in 
+    # if the col_name is(not) in what? data? we can also look at class level cols or sacct query.
+    # 
+    # yoder 2026-10-09: put these back into the main list; we'll handle dynamic column lists in processing.
+    # js_col_f += [(cl, cl, lambda x: ','.join([str(s) if not str(s)=='nan' else '' for s in x if not s is None]) )
+    #  for cl in ('TRESUsageInMin', 'TRESUsageInAve', 'TRESUsageInMax', 'TRESUsageInTot') if cl in data.dtype.names]
     #
     n_cpu = int(n_cpu or 1)
     js_dtype = numpy.dtype([(n, t[0] if isinstance(t,tuple) else t) for n,t in data.dtype.descr ] + [('NGPUs', '<i8')] )
     if verbose:
         print('*** computing jobs_summary func on {} cpu'.format(n_cpu))
     #
+    # Use Python MPP. set up Pool() and workers, then call back to this function semi-recursively, with n_cpu=1
     if n_cpu > 1:
         # this should sort in place, which could cause problems downstream, so let's use an index:
-        print('*** DEBUG: data[JobID]: {}, data[Submit]: {}'.format( (None in data['JobID']), (None in data['Submit']) ))
+        #print(f'*** DEBUG: data[JobID]: {}, data[Submit]: {}'.format( (None in data['JobID']), (None in data['Submit']) ))
         #
         # Getting some "can't sort None type" errors:
         if verbose:
             print('*** DEBUG: NoneType evals...')
             print('*** DEBUG: type(data), len(data): ', type(data), len(data) )
-            #print('*** DEBUG: nans in JobID?: ', numpy.isnan(data['JobID']).any() )
             print('*** DEBUG: nans in Submit?: ', numpy.isnan(data['Submit']).any() )
             print('*** DEGUG: Nones in JobID: ', numpy.sum([s is None for s in data['JobID']]))
         #
@@ -3898,15 +4313,15 @@ def calc_jobs_summary(data=None, verbose=0, n_cpu=None, step_size=1000):
     #ix_user_jobs = numpy.array([not ('.batch' in s or '.extern' in s) for s in data['JobID']])
     # how do we do a distributed string operation in a numpy.array()?
     #
-    # It looks like this was an expensive way to compute data['JobID_parent'], before we knew about _parent. This should save us some compute time!
-    #job_ID_index = {ss:[] for ss in numpy.unique([s[0:(s+'.').index('.')]
-    #                                            for s in data['JobID'][ix_user_jobs] ])}
+    # create an index of sub-jobs (job steps, HET_JOB gropus?) for each _parent:
     job_ID_index = {ss:[] for ss in numpy.unique( data['JobID_parent'] )}
     #
+    # holding table:
     jobs_summary = numpy.zeros( shape=(len(job_ID_index), ), dtype=js_dtype)
     #
     # build an index of unique ids : {jobid_parent:[k1, k2, k3...],}
     for k,s in enumerate(data['JobID_parent']):
+        # add job indices to job_ID_index: ({parent_id: [k1, k2, k3]})
         job_ID_index[s] += [k]
     #
     if verbose:
@@ -3944,37 +4359,27 @@ def calc_jobs_summary(data=None, verbose=0, n_cpu=None, step_size=1000):
 #        jobs_summary[k]['NNodes'] = numpy.nanmax(sub_data['NNodes']).astype(int)
 #        jobs_summary[k]['NTasks'] = numpy.nanmax(sub_data['NTasks']).astype(int)
         #
-        # 5 july 2022, yoder: adding MaxRSS,AveRSS,AveVMsize,MaxVMsize,MaxDiskWrite,MaxDiskRead,AveDiskWrite,AveDiskRead
-        #  to nanmax()
-        # NOTE: The better way to assign these is to set up an array of [(col, func), ...], (see above):
-#        jobs_summary[['End', 'Start', 'NCPUS', 'NNodes', 'NTasks','MaxRSS','AveRSS','MaxVMSize','AveVMSize','MaxDiskWrite','AveDiskWrite','MaxDiskRead','AveDiskRead','NGPUs']][k] = numpy.nanmax(sub_data['End']),\
-#            numpy.nanmin(sub_data['Start']),\
-#            numpy.nanmax(sub_data['NCPUS']).astype(int),\
-#            numpy.nanmax(sub_data['NNodes']).astype(int),\
-#            numpy.nanmax(sub_data['NTasks']).astype(int),\
-#            numpy.nanmax(sub_data['MaxRSS']),\
-#            numpy.nanmax(sub_data['AveRSS']),\
-#            numpy.nanmax(sub_data['MaxVMSize']),\
-#            numpy.nanmax(sub_data['AveVMSize']),\
-#            numpy.nanmax(sub_data['MaxDiskWrite']),\
-#            numpy.nanmax(sub_data['AveDiskWrite']),\
-#            numpy.nanmax(sub_data['MaxDiskRead']),\
-#            numpy.nanmax(sub_data['AveDiskRead'],\
-#            numpy.nanmax(numpy.array([get_NGPUs(s) for s in sub_data['AllocTRES']]).astype(int))
-#            )
-        # this should do the trick for a compact format:
-        # "(col) name 1", "(col) name 2", "function"
-        cls = [n1 for n1, n2, f in js_col_f]
+        #
+        # Now, calculate the summary data, for known col names (from -> to, function)
+        #. 
+        # NOTE: we should rename the "names" to reflect whether they are src or dest (raw data or jobs_summary), eg:
+        # cls = [n_summary for n_summary, n_raw, f in js_col_f]
+        # should the condition be, if (n2 in subdata.dype.names and n1 in jobs_summary.dtype.names ) ?
+        cls = [n1 for n1, n2, f in js_col_f if n2 in sub_data.dtype.names]
         try:
-            jobs_summary[cls][k] = tuple([f(sub_data[n2]) for (n1, n2, f) in js_col_f])
-        except:
+            # yoder: add condition that n2 is in the source data, so we can set up col_dest, col_src mappings
+            #. but allow the data set/query/col-list to be dynamic.
+            #jobs_summary[cls][k] = tuple([f(sub_data[n2]) for (n1, n2, f) in js_col_f])
+            jobs_summary[cls][k] = tuple([f(sub_data[n2]) for (n1, n2, f) in js_col_f if n2 in sub_data.dtype.names])
+        except Exception as e:
             print('*** EXCEPTION sub_data: ', sub_data)
             print('*** *** dtype: ', sub_data.dtype)
+            print(f"Exception Message: {e}")
             #
             print('*** *** run through sub_data cols:')
             for n1,n2,f in js_col_f:
                 print(f' ** ** {n1} :: {n2} :: {f}')
-                print(f' ** ** sub_data[n2]:: {sub_data[n2]}')
+                print(f' ** ** sub_data[{n2}]:: {sub_data[n2]}')
                 print(f' **  * {f(sub_data[n2])}')
             raise Exception()
         #
@@ -3989,15 +4394,21 @@ def calc_jobs_summary(data=None, verbose=0, n_cpu=None, step_size=1000):
     # __init__ (or wherever we call calc_jobs_summary() ), and add extra cols after we get the
     #. main jobs_summary array.
     #
-    # Get an array of the new data ()
-    # merge that array into jobs_summary (note the newer merge syntax...)
-    tres_data = self.get_TRESUsageIn_data(jobs_summary=jobs_summary, TUI_min=None, TUI_ave=None, TUI_max=None, TUI_tot=None)
+    # 2026-07-2024 yoder: Get an array TRESUsageIn data:
+    #. But, this is the calc_jobs_summary() defined outside of the class scope, so we can parallelize
+    #. (which I wish we never did -- because we only did it to accommodate a really slow HPC, and now
+    #. it's really messy). So doing TRESUsage here -- outside the class scope, would potentially parallelize
+    #  that part of the job, but it's a small gain and it's messy, so let's just do it inside the Class()
+    #. scope, not here.
     #
-    # we can't merge these directly, because they include 'O' string-like types. We can "fix" the dtypes,
-    #. add cols one at a time, other hard things, or just use pandas.
-    df1 = pd.DataFrame(jobs_summary)
-    df2 = pd.DataFrame(tres_data)
-    jobs_summary=pd.concat([df1, df2], axis=1).to_records(index=False)
+    # merge that array into jobs_summary (note the newer merge syntax...)
+    # tres_data = self.get_TRESUsageIn_data(jobs_summary=jobs_summary, TUI_min=None, TUI_ave=None, TUI_max=None, TUI_tot=None)
+    # #
+    # # we can't merge these directly, because they include 'O' string-like types. We can "fix" the dtypes,
+    # #. add cols one at a time, other hard things, or just use pandas.
+    # df1 = pandas.DataFrame(jobs_summary)
+    # df2 = pandas.DataFrame(tres_data)
+    # jobs_summary=pandas.concat([df1, df2], axis=1).to_records(index=False)
     # 
     return jobs_summary
 #
@@ -4442,7 +4853,7 @@ def plot_layer_cake(data=None, layers=None, time_col='time', ave_len=1, ax=None)
     #
     return numpy.array([T,z]).transpose()
 #
-def get_pie_slices(sum_data, slice_data, slice_names=None):
+def get_pie_slices(sum_data, slice_data, slice_names=None, top_N=None, other_label='other'):
     '''
     # basically, aggregate col_sum in groups of slice_names (which by default = unique(col_slices))
     # One tricky point is, to_encode() or not_to_encode().
@@ -4454,6 +4865,9 @@ def get_pie_slices(sum_data, slice_data, slice_names=None):
     #  eg, slice_k = sum(sum_data[slice_data==slice_name_k])
     '''
     #
+    # TODO: enable top_N, 'balance' or "other" -- so return slices for the top N, then sum the rest.
+    #. to do this, compute the whole array, then sort, then return a subset.
+    #
     if slice_names is None:
         #slice_names = list(set(slice_data))
         slice_names = numpy.unique(slice_data)
@@ -4461,8 +4875,19 @@ def get_pie_slices(sum_data, slice_data, slice_names=None):
     # This is probably the 'right' way to do this:
     slice_names = numpy.array(slice_names).astype(numpy.array(slice_data).dtype)
     #
-    #return numpy.array([[ky,numpy.sum(sum_data[slice_data==ky])] for ky in slice_names])
-    return numpy.array( [(ky,numpy.sum(sum_data[slice_data==ky]) ) for ky in slice_names], dtype=[('name', f'{slice_names.dtype}'), ('value', '<f8')])
+    if top_N is None:
+        #return numpy.array([[ky,numpy.sum(sum_data[slice_data==ky])] for ky in slice_names])
+        return numpy.array( [(ky,numpy.sum(sum_data[slice_data==ky]) ) for ky in slice_names], dtype=[('name', f'{slice_names.dtype}'), ('value', '<f8')])
+    else:
+        full_array = numpy.array( [(ky,numpy.sum(sum_data[slice_data==ky]) ) for ky in slice_names], dtype=[('name', f'{slice_names.dtype}'), ('value', '<f8')])
+        full_array = full_array[numpy.argsort(full_array['value'])[::-1]]
+        r_array = numpy.empty(top_N + 1, dtype=[('name', f'{slice_names.dtype}'), ('value', '<f8')])
+        r_array[0:top_N]= full_array[0:top_N]
+        #
+        r_array[top_N] = (other_label, numpy.sum(full_array['value'][top_N:]))
+        #
+        return r_array
+        
 #
 def plot_pie(sum_data, slice_data, slice_names=None, n_decimals=1, autopct='%1.1f%%', wedgeprops=None, ax=None):
     '''
@@ -4645,7 +5070,7 @@ class SINFO_obj(object):
     #           Which is not available from squeue or sacct
     node_states = {}
     format_fields_node = ['nodelist','nodehost','nodes','partition','cpus','memory','statecompact',\
-               'available','gres','features:100']
+               'available','gres','features:200']
     format_fields_mem = ['NodeHost','Memory','AllocMem']
     #
     # Unavaiable states (ie, if it's in this state, it's not available). Note that a good practice is
@@ -4709,6 +5134,7 @@ class SINFO_obj(object):
         #
         if do_sinfo:
             self.set_sinfo_data()
+            #self.node_index = {n:k for k,n in enumerate(self.sinfo_data['NODELIST']) }
         else:
             print(f'** SINFO_str: {sinfo_str}')
     #
@@ -4753,6 +5179,11 @@ class SINFO_obj(object):
             )
         #
         self.dtype      = self.sinfo_data.dtype
+        self.node_index = {n:k for k,n in enumerate(self.sinfo_data['NODELIST']) }
+        if verbose:
+            print('** DEBUG: should have set node_index now: ', self.node_index)
+        #
+        return self.sinfo_data
     #        
     def get_sinfo_data(self, sinfo_delim=None, verbose=None):
         # , sinfo_str=None, sinfo_delim=None
@@ -4831,8 +5262,136 @@ class SINFO_obj(object):
                 output[name] = [''  if v is None else str(v) for v in sinfo_data[name]]
 
         return output
+    #
+    def get_node_features(self, name=None, index=None):
+        #, sinfo_data=None):
+        '''
+        # parse AVAIL_FEATURES for... available features.
+        '''
+        #
+        if name is None and index is None:
+            return None
+        if name is None:
+            k = index
+        if index is None:
+            k = self.node_index.get(name, None)
+            if k is None:
+                # an unassigned job.
+                return None
+        #if sinfo_data is None:
+        #    sinfo_data = self.sinfo_data
+        #
+        # yoder 2026-08-27: getting len=1 for x.split(:), so handling it with a hack for now; reqire len(x.split(':')==2)
+        return dict([x.split(':') for x in (self['AVAIL_FEATURES'][k]).split(',') if len(x.split(':'))==2])
+    #
+    def get_mean_gpu_mem(self, nodelist=None, f_agg=numpy.mean):
+        # special GPU_MEM case for get_mean_node_feature()
+        #print('** DEBUG: ', (nodelist.lower() == 'none_assigned') )
+        #if nodelist.lower() == 'none_assigned':
+        #    return None
+       #
+        return self.get_mean_node_feature(nodelist=nodelist, node_feat='GPU_MEM', f_agg=f_agg )
 
+    def get_mean_node_feature(self, nodelist=None, node_feat='GPU_MEM', f_agg=numpy.mean):
+        '''
+        # a half-abstract function to get the mean value (must be numerical type...), eg. GPU_MME, NCPUS, etc.
+        # from a possibly compact nodelist.
+        # @nodelist: node_name or compact node name, from 'nodelist' field. Should be string-like
+        # @node_feat: feature to aggregate.
+        # @f_agg: aggregating function. Usually numpy.mean()
+        #
+        # Non-homogeneous nodelists: f_agg() is computed only over nodes that include
+        #.  the feature in quesiton. A TODO might be to set that as optional, but
+        #.  I'm not sure under what circumstances that would beis a meaningful metric.
+        #
+        '''
+        #print('*** DEBUG: nodelist: ', nodelist)
+        # Handle input types as best we can. Trap for bytes and an array, instead of a scalar string.
+        if not isinstance(nodelist, str) or isinstance(nodelist, bytes):
+            #nodelist = nodelist[0]
+            if isinstance(nodelist[0], bytes):
+                nodelist = [s.decode() for s in nodelist]
+            nodelist = ','.join(nodelist)
+            #print('** DEBUG: join()ing nodelist... ', nodelist)
+        #
+        # some notes:
+        #values = [kmg_to_num(self.get_node_features(node).get(node_feat, None)) 
+        #              for node in hpc_nlp.expand_nodelist(nodelist) ]
+        #values = [v for v in values if not v is None]
+        #return f_agg(values)
+        #
+        #nodes = [n for n in hpc_nlp.expand_nodelist(nodelist) \
+        #       if not (n is None or n.lower()=='none_assigned')]
+        #
+        #nodes = [n for n in nodes if not n is None]
+        #print('** * ***: ', nodes)
 
+        #features = [self.get_node_features(n) fo rn in nodes]
+        #print(f'** ** FEATURES: {features}')
+        #
+        # NOTE: if the NODELIST field is too short -- or the list of nodes is way too long, eg. for a non-
+        #  stanard architecture, like N MPI_nodes + a few GPUs, this will break. Ideally, we probably want
+        #  to validate NODELIST, but it is not clear how to do that. We could wrap the whole thing in a try()
+        # but... let's see if we can just handle the case where self.get_node_features(node) is None, or
+        # at least does not have keys()
+        #
+        return f_agg([kmg_to_num(self.get_node_features(node).get(node_feat, None)) 
+                   for node in hpc_nlp.expand_nodelist(nodelist) \
+                   if not (node is None or node.lower()=='none_assigned')
+                   and node_feat in self.get_node_features(node).keys()])
+        #
+        # yoder 2026-10-22: adding hasattr() validation. Not sure what happens if this returns empty...
+        # return f_agg([kmg_to_num(self.get_node_features(node).get(node_feat, None)) 
+        #            for node in hpc_nlp.expand_nodelist(nodelist) \
+        #            if not (node is None or node.lower()=='none_assigned')
+        #            and hasattr(self.get_node_features(node), 'get') 
+        #            and node_feat in self.get_node_features(node).keys()])
+        
+
+    def node_class_summary(self):
+        node_classes = {}
+        for rw in self:
+            #
+            if rw[1].startswith('sh02'):
+                node_class = f'SH02-{int(rw["MEMORY"]/1000)}GB'
+                #print('** ** ', rw['GRES'])
+                if 'gpu' in rw['GRES']:
+                    #print('** ** ', rw['GRES'])
+                    node_class = f"{node_class}-gpu{self.get_node_features(rw[1]).get('GPU_SKU', 'GPU')}"
+            else:
+                node_class = self.get_node_features(rw[1]).get('CLASS', 'SH02')
+                #print('** ', node_class)
+            #
+            if not node_class in node_classes.keys():
+                #node_classes[node_class] = [0,0,0]
+                node_classes[node_class] = numpy.zeros(3)
+            #     node_classes[node_class] =  {'nodes': 0, 'cpus':0, 'gpus':0}
+            #
+            node_classes[node_class] += numpy.array([1, rw['CPUS'], rw['GPUS']] )
+            # node_classes[node_class][0] += 1
+            # node_classes[node_class][1] += rw['CPUS']
+            # node_classes[node_class][2] += rw['GPUS']
+            #
+        nc_array = [ tuple([ky] + [int(x) for x in vls]) for ky,vls in node_classes.items()]
+        # for rw in nc_array:
+        #     print('* * ', rw)
+        #
+        return numpy.array(nc_array, dtype=[ ('class', f'U{max([len(k) for k in node_classes.keys()])}'), ('Nodes', int),\
+                ('CPUs', int), ('GPUs', int)])
+    #
+    def node_generation_summary(self):
+        # summary of node generation, eg. SH3, SH4, etc.
+        node_classes = {}
+        for rw in self:
+            sh_gen = rw[1].split('-')[0]
+            if not sh_gen in node_classes.keys():
+                node_classes[sh_gen] = numpy.array([0,0,0])
+            node_classes[sh_gen] += numpy.array([1, rw['CPUS'], rw['GPUS']])
+        #
+        n_len = max( len(ky) for ky in node_classes.keys())
+        
+        return numpy.array( [tuple([ky] + list(vls)) for ky,vls in node_classes.items()], dtype=[('sh_gen', f'U{n_len}'),\
+            ('Nodes', int), ('CPUs', int), ('GPUs', int)])
     #
     @property
     def total_nodes(self):

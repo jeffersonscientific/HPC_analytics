@@ -16,11 +16,27 @@ import scipy.constants
 import matplotlib.dates as mpd
 #import pylab as plt
 import datetime as dtm
-import pytz
+#import pytz
 import multiprocessing as mpp
 import pickle
 import json
 import h5py
+#
+# 2026-08-2024 yoder: handle python@3.9 --> @3.12 transition:
+#import sys
+import platform
+py_version = sys.version
+py_version_info = sys.version_info
+# Example check: if sys.version_info.major == 3: ...
+#print('** ', py_version)
+#print('** ', py_version_info.major, py_version_info.minor)
+#
+if py_version_info.major>=3 and py_version_info.minor <= 9:
+    import pytz
+else:
+    #from datetime import datetime, timezone
+    from datetime import timezone as pytz
+#
 #
 import subprocess
 import shlex
