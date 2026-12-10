@@ -43,6 +43,11 @@ try:
 except:
     import hpc_lib
 #
+try:
+    from . import gpu_efficiency as gep
+except:
+    import hpc_lib as gep
+#
 # template data; margins in inches.
 pptx_template_profiles = {'simple_crimson':
                         {'margin_left':.5, 'margin_right':0., 'margin_top':0., 'margin_bottom':0., 'pathname':'pptx_templates/SRC_simple_red_block_template.pptx' }
@@ -67,8 +72,7 @@ class SACCT_PPTX_Deck(object):
                         'activite_gpus':{'agenda_text': 'Active GPUs and Jobs'}, 
                         'active_gpu_breakout':{'f':'function', 'kwargs':{'group_by':'account'}}, 
                         'gpu_efficiency':{}
-                                 }
-                        
+                                 }            
     slides_list_default = ['title', 'agenda', 'active_cpus', 'job_topologies']
     #
     def __init__(self, partition=None, group=None, user=None, 
@@ -78,14 +82,23 @@ class SACCT_PPTX_Deck(object):
                           extra_slide_types=None, cluster_name="Sherlock", report_type_description=None,
                           pptx_template='simple_crimson',
                           delete_existing_report=True, verbose=False,
-                          SINFO_obj=None, SACCT_obj=None
+                          SINFO_obj=None, SACCT_obj=None, GPU_obj=None, do_gpu_efficiency=False
                       ):
 
         '''
         Add some doc strings here...
+        @GPU_obj: Largely allowing this to be passed for diagnostic purposes.
+        #. it is computed from SACCT_obj + SINFO_obj + GPU_obj, but GPU_obj 
+        # can take a long time, and is just computed from SACCT_obj.
+        # @do_gpu_efficiency: the gpu_efficiency metrics are expensive, in terms of time, compute, and memory
+        #  so let's make them optional -- even if GPU jobs are found.
+        #
         '''
 #         # Handle some default values, too bulky to just use ={default}
 #         self.slide_types_dict.update(extra_slide_types)
+        #
+        self.gpu_section_pic_path = 'pptx_templates/gpu_image_stock.jpg'
+        #self.gpu_section_pic_path =      'pptx_templates/IMG_4653.jpeg'
         #
         if slides_list is None:
             slides_list = self.slides_list_default.copy()
@@ -117,6 +130,8 @@ class SACCT_PPTX_Deck(object):
         #  -- eg, for "CPU Hours by group" , but there are cases where this option will add value.
         #
         # get SACCT_ and SINFO_obj objects:
+        # TODO: Consider computing SINFO_obj more liberally, on the fly. It's an inexpensive compute
+        #. and often beneficial to compute based on known hostnames, etc.
         if SINFO_obj is None and not partition is None:
             SINFO_obj = hpc_lib.SINFO_obj(partition=partition, sinfo_prams={'--Node':''}, Format_fields='node',
                             verbose=False, do_sinfo=True
@@ -177,15 +192,16 @@ class SACCT_PPTX_Deck(object):
         # We should now have the data objects we need to compute metrics, make figures, create report.
         #
         # CREATE a Presentation() object:
-        # yoder: adding pptx_template
         pptx_report = pptx.Presentation(pptx_template_pathname)
         #
         # shortcuts for slide width, height:
         self.slide_width  = pptx_report.slide_width.inches
         self.slide_height = pptx_report.slide_height.inches
+        self.have_gpus = numpy.sum(SACCT_obj['NGPUs']*SACCT_obj['Elapsed'])>0.
+        #
         pptx_report.save(report_pathname)
         #
-        # Don't need these as return dataclasses, since we're in a Class instance now.
+        # Don't need these as return dataclasses, since this is the __init__() of a Class instance now.
         # @dataclasses.dataclass
         # class REP:
         #     sinfo: hpc_lib.SINFO_obj
@@ -243,8 +259,38 @@ class SACCT_PPTX_Deck(object):
         slide = prs.slides.add_slide(prs.slide_layouts[0])
 
         slide.shapes.title.text = f"SACCT Reporting for {self.cluster_name}\
-         Group: {SACCT_obj.partition}, Group: {SACCT_obj.account}, User: {SACCT_obj.user}"
+         Group: {SACCT_obj.partition}, Group: {SACCT_obj.group}, User: {SACCT_obj.user}"
+
         slide.placeholders[1].text = f'({str(SACCT_obj.start_date.date())} - {str(SACCT_obj.end_date.date())})'
+        #
+        if do_save:
+            prs.save(self.report_pathname)
+        return slide
+
+    def slide_section_title(self, do_save=True, text_1=None, text_2=None, pic_path=None):
+        '''
+        Base class title slide.
+        '''
+        # Section TITLE SLIDE:
+        prs = self.pptx_report
+        #partition = self.partition
+        #SACCT_obj = self.SACCT_obj
+        #
+        if text_1 is None:
+            text_1 = 'SECTION'
+        if text_2 is None:
+            text_2 = ''
+        #if pic_path is None:
+        #    pic_path = self.gpu_section_pic
+        #
+        slide = prs.slides.add_slide(prs.slide_layouts[0])
+
+        slide.shapes.title.text = text_1
+        #slide.shapes.title.text = f"SACCT Reporting for {self.cluster_name}\
+        # Group: {SACCT_obj.partition}, Group: {SACCT_obj.account}, User: {SACCT_obj.user}"
+        slide.placeholders[1].text = text_2
+        if not pic_path.strip() == '' and not pic_path is None:
+            pic = slide.placeholders[2].insert_picture(pic_path)
         #
         if do_save:
             prs.save(self.report_pathname)
@@ -253,7 +299,8 @@ class SACCT_PPTX_Deck(object):
     # Slides (and supporting functions) that can be easily abstracted to multiple report types  can go here:
     #
     def slide_active_cpus(self, SACCT_obj=None, SINFO_obj=None, with_trendline=True,
-          cpu_jobs=True, gpu_jobs=True, plot_max=True, cpu_col='NCPUS', do_save=False):
+          cpu_jobs=True, gpu_jobs=True, plot_max=True, cpu_col='NCPUS', do_save=False,
+          report_type=None):
         '''
         # TODO: is this Partition scope, or should it move to the parent/base  class?
         #
@@ -270,6 +317,8 @@ class SACCT_PPTX_Deck(object):
         SACCT_obj = SACCT_obj or self.SACCT_obj
         SINFO_obj = SINFO_obj or self.SINFO_obj
         img_path = self.img_path
+        if report_type is None or report_type.strip()=='':
+            report_type=self.report_type
         #
         # this is going to be a little bit spaghetti-like, but let's just split two types of reports,
         #. CPU and GPU. Note that CPU then has three sub-types: All jobs (CPU + GPU), CPU-only, GPU-only.
@@ -322,7 +371,6 @@ class SACCT_PPTX_Deck(object):
         rep_cpu_lc = SACCT_obj.report_activecpus_jobs_layercake_and_CDFs(group_by='Partition',
              trendline=with_trendline, cpu_max=n_cpus_total, jobs_summary=js,
              cpu_col=cpu_col, cpu_lbl_str=f'{cpu_str.upper()}s')
-
         #
         # plot total CPUs in partition. Also, subtract CPUs associated with GPUs. For now, this is just
         #. something we know. we will need to work harder to get it from data.
@@ -366,7 +414,8 @@ class SACCT_PPTX_Deck(object):
         #
         title_slide = slide.shapes.title
         #slide.shapes.title.text = f"{partition.upper()} Active CPUs and Jobs\n(jobs_str)"
-        title_slide.text = f"Active {cpu_str}s and Jobs, {jobs_str}, {self.cluster_name}.{SACCT_obj.partition} Partition"
+        grouping_str = SACCT_obj.__dict__.get(report_type, '(Custom)')
+        title_slide.text = f"Active {cpu_str}s and Jobs, {jobs_str}, {self.cluster_name}.{grouping_str} {report_type.capitalize()}"
         #
         # figure:
         margin_top  = self.margin_top + .25
@@ -397,7 +446,7 @@ class SACCT_PPTX_Deck(object):
         font_pt=pptx.util.Pt(18)
         #
         p = tf.add_paragraph()
-        p.text = f"Top: Time number of active/reserved {cpu_str}s and jobs (time series)"
+        p.text = f"Top: Number of active/reserved {cpu_str}s and jobs (time series)"
         p.alignment = PP_ALIGN.LEFT
         p.level = 0
         #
@@ -443,7 +492,9 @@ class SACCT_PPTX_Deck(object):
 
         return rep_cpu_lc
     #
-    def fig_gpus_util_tot_cdfs(self, SACCT_obj=None, SINFO_obj=None, nbins=25, fig_fname=None, verbose=False):
+    #def fig_gpus_util_tot_cdfs(self, GPU_eff_obj=None, SACCT_obj=None, SINFO_obj=None, nbins=25, fig_fname=None, verbose=False):
+    def fig_gpus_util_tot_cdfs(self, GPU_eff_obj=None, SACCT_obj=None, SINFO_obj=None, GPU_obj=None, nbins=25, fig_fname=None, verbose=False):
+
         '''
         # stack of two gpu_util_tot, gpu_util-per-gpu figures (gpu_util_tot, gpu_util_tot/ngpus). 
         # In principle, this could be
@@ -455,15 +506,23 @@ class SACCT_PPTX_Deck(object):
         verbose = verbose or self.verbose
         #report_type_description = report_type_description or self.report_type_description
         #
-        SACCT_obj = SACCT_obj or self.SACCT_obj
-        SINFO_obj = SINFO_obj or self.SINFO_obj
+        # Allow GPU_eff_obj to be calculated here, but we'll want to discourage this, since it's very expensive...
+        #  Well, GPU _obj is expensive to calculate. General practice should be to compute GPU_eff_obj
+        #. in advance, then pass to GPU-efficiency metric functions.
+        if GPU_eff_obj is None:
+            SACCT_obj = SACCT_obj or self.SACCT_obj
+            SINFO_obj = SINFO_obj or self.SINFO_obj
+            GPU_obj   = GPU_obj or self.GPU_obj
+            #
+            GPU_eff_obj = dep.GPU_SACCT_efficiency_masher(SACCT_obj=SACCT_obj, 
+                SINFO_obj=SINFO_obj, GPU_obj=GPU_obj)
+        #xx = SACCT_obj.GPU_efficiency(SINFO_obj=SINFO_obj, do_mem_tot=True)
         #
         if fig_fname is None:
             fig_fname = f'gpu_util_tot_CDFs.jpg'
         img_path = self.img_path
         cdfs_pathname = os.path.join(img_path, fig_fname)
         #
-        xx = SACCT_obj.GPU_efficiency(SINFO_obj=SINFO_obj, do_mem_tot=True)
         fg = plt.figure(figsize=(7,10))
         #
         ax1 = fg.add_subplot(2,1,1)
@@ -471,7 +530,7 @@ class SACCT_PPTX_Deck(object):
         #
         ax = ax1
         ax.set_title('GPU Utilization, total', size=16)
-        hh = ax.hist(xx['gpuutil_tot'], bins=nbins, weights=xx['Elapsed'],
+        hh = ax.hist(GPU_eff_obj['gpu_util_tot'], bins=nbins, weights=GPU_eff_obj['Elapsed'],
                       cumulative=True, histtype='step', lw=3, density=True)
         q_steps_tot = plot_CDF_quantiles(hh=hh, ax=ax, ls='-')
         # returns [[q,x,y], ]]
@@ -483,7 +542,7 @@ class SACCT_PPTX_Deck(object):
         # can this just be 'gpuutil_ave' ? No. I believe _tot/ngpus is the only way to consistently 
         #. normalize by gpu (ie, --ntasks=1 --gpus=8 and --ntasks=8 --gpus=8) will give the same value
         #. for x/ngpus.
-        hh = ax.hist(xx['gpuutil_tot']/xx['NGPUs'], bins=nbins, weights=xx['Elapsed']*xx['NGPUs'],
+        hh = ax.hist(GPU_eff_obj['gpu_util_tot']/GPU_eff_obj['NGPUs'], bins=nbins, weights=GPU_eff_obj['Elapsed']*GPU_eff_obj['NGPUs'],
                       cumulative=True, histtype='step', lw=3, density=True)
         q_steps_tot_per = plot_CDF_quantiles(hh, ax=ax, ls='-')
         #x_steps_util_tot = plot_CDF_xsteps(hh=hh, ax=ax, ls='--')
@@ -499,13 +558,13 @@ class SACCT_PPTX_Deck(object):
         class REP:
             fig_path: str
             fig: plt.figure
-            efficiencies: numpy.ndarray
+            efficiencies: gep.GPU_SACCT_efficiency_masher
             quantiles_tot: numpy.ndarray
             quantiles_tot_per: numpy.ndarray
         #return fg
-        return REP(cdfs_pathname, fg, xx, q_steps_tot, q_steps_tot_per)
+        return REP(cdfs_pathname, fg, GPU_eff_obj, q_steps_tot, q_steps_tot_per)
     #
-    def fig_gpus_vram_tot_cdfs(self, SACCT_obj=None, SINFO_obj=None, nbins=25, fig_fname=None, verbose=False):
+    def fig_gpus_vram_tot_cdfs(self, GPU_eff_obj=None, SACCT_obj=None, SINFO_obj=None, GPU_obj=None, nbins=25, fig_fname=None, verbose=False):
         '''
         # stack of two vram_tot, vram-per-gpu figures (vram_tot, vram_tot/ngpus). In principle, this could be
         #. abstracted to take a vram_ col as a parameter. However, it really only works well to normalize
@@ -515,22 +574,28 @@ class SACCT_PPTX_Deck(object):
         verbose = verbose or self.verbose
         #report_type_description = report_type_description or self.report_type_description
         #
+        # TODO: add gpu_mash (GPU_eff=GPU_SACCT_efficiency_masher() as a parameter.
         SACCT_obj = SACCT_obj or self.SACCT_obj
         SINFO_obj = SINFO_obj or self.SINFO_obj
+        GPU_obj   = GPU_obj or self.GPU_obj
+        # 
+        if GPU_eff_obj is None:
+            GPU_eff_obj = gep.GPU_SACCT_efficiency_masher(SINFO_obj=SINFO_obj, SACCT_obj=SACCT_obj, GPU_obj=GPU_obj)
         #
         if fig_fname is None:
             fig_fname = f'gpu_vram_tot_CDFs.jpg'
         img_path = self.img_path
         cdfs_pathname = os.path.join(img_path, fig_fname)
         #
-        xx = SACCT_obj.GPU_efficiency(SINFO_obj=SINFO_obj, do_mem_max=True, do_mem_tot=True)
+        
+        #
         fg = plt.figure(figsize=(7,10))
         #
         ax1 = fg.add_subplot(2,1,1)
         ax2 = fg.add_subplot(2,1,2)
         ax = ax1
         ax.set_title('GPUmem, Total', size=16)
-        hh = ax.hist(xx['gpumem_tot']/hpc_lib.GB, bins=nbins, weights=xx['Elapsed'],
+        hh = ax.hist(GPU_eff_obj['gpu_mem_tot']/hpc_lib.GB, bins=nbins, weights=GPU_eff_obj['Elapsed'],
                       cumulative=True, histtype='step', lw=3, density=True)
         #
         # returns [[q,x,y], ]]
@@ -541,7 +606,7 @@ class SACCT_PPTX_Deck(object):
         #
         ax = ax2
         ax.set_title('GPUmem, total per-GPU', size=16)
-        hh = ax.hist(xx['gpumem_tot']/(xx['NGPUs']*hpc_lib.GB), bins=nbins, weights=xx['Elapsed']*xx['NGPUs'],
+        hh = ax.hist(GPU_eff_obj['gpu_mem_tot']/(GPU_eff_obj['NGPUs']*hpc_lib.GB), bins=nbins, weights=GPU_eff_obj['Elapsed']*GPU_eff_obj['NGPUs'],
                       cumulative=True, histtype='step', lw=3, density=True)
         q_steps_fig1 = plot_CDF_quantiles(hh, ax=ax, ls='-')
         x_steps_fig1 = plot_CDF_xsteps(hh=hh, ax=ax, ls='--')
@@ -564,7 +629,7 @@ class SACCT_PPTX_Deck(object):
         #return fg
         return REP(cdfs_pathname, fg, q_steps_fig0, q_steps_fig1, x_steps_fig0, x_steps_fig1)
 
-    def fig_gpus_2x2_vram_cdfs(self, SACCT_obj=None, SINFO_obj=None, fig_fname=None, verbose=False):
+    def fig_gpus_2x2_vram_cdfs(self, GPU_eff_obj=None, SACCT_obj=None, SINFO_obj=None, fig_fname=None, verbose=False):
         '''
         # Original, 2 x 2 figure of vRAM_max, vRAM_max_per_gpu, vRAM_tot, vRAM_tot_per_gpu
         # This works, but the vram_max-per-gpu figure is (often?) wonky, so let's split it to two figures,
@@ -583,7 +648,9 @@ class SACCT_PPTX_Deck(object):
         img_path = self.img_path
         cdfs_pathname = os.path.join(img_path, fig_fname)
         #
-        xx = SACCT_obj.GPU_efficiency(SINFO_obj=SINFO_obj, do_mem_max=True, do_mem_tot=True)
+        #xx = SACCT_obj.GPU_efficiency(SINFO_obj=SINFO_obj, do_mem_max=True, do_mem_tot=True)
+        if GPU_eff_obj is None:
+            GPU_eff_obj = gep.GPU_SACCT_efficiency_masher(SINFO_obj=SINFO_obj, SACCT_obj=SACCT_obj, GPU_obj=GPU_obj)
         #
         fg = plt.figure(figsize=(14,10))
         #
@@ -594,7 +661,7 @@ class SACCT_PPTX_Deck(object):
         #
         ax = ax1
         ax.set_title('GPUmem_max', size=16)
-        hh = ax.hist(xx['gpumem_max']/hpc_lib.GB, bins=25, weights=xx['Elapsed']*xx['NGPUs'],
+        hh = ax.hist(GPU_eff_obj['gpumem_max']/hpc_lib.GB, bins=25, weights=GPU_eff_obj['Elapsed']*GPU_eff_obj['NGPUs'],
                       cumulative=True, histtype='step', lw=3, density=True)
         #
         # returns [[q,x,y], ]]
@@ -606,7 +673,7 @@ class SACCT_PPTX_Deck(object):
         #print('** DEBUG dtype: ', xx.dtype.names)
         ax = ax2
         ax.set_title('GPUmem_tot', size=16)
-        hh = ax.hist(xx['gpumem_tot']/hpc_lib.GB, bins=25, weights=xx['Elapsed']*xx['NGPUs'],
+        hh = ax.hist(GPU_eff_obj['gpumem_tot']/hpc_lib.GB, bins=25, weights=GPU_eff_obj['Elapsed']*GPU_eff_obj['NGPUs'],
                       cumulative=True, histtype='step', lw=3, density=True)
         q_steps_tot = plot_CDF_quantiles(hh, ax=ax, ls='-')
         x_steps_tot = plot_CDF_xsteps(hh=hh, ax=ax, ls='--')
@@ -618,7 +685,7 @@ class SACCT_PPTX_Deck(object):
         ax.set_title('GPUmem_max-per-GPU', size=16)
         ngpus  = xx['NGPUs']
         ntasks = xx['NTasks']
-        hh = ax.hist(xx['gpumem_max']*(xx['NTasks'])/(ngpus*hpc_lib.GB), bins=25, weights=xx['Elapsed']*xx['NGPUs'],
+        hh = ax.hist(GPU_eff_obj['gpumem_max']*(GPU_eff_obj['NTasks'])/(ngpus*hpc_lib.GB), bins=25, weights=GPU_eff_obj['Elapsed']*GPU_eff_obj['NGPUs'],
                       cumulative=True, histtype='step', lw=3, density=True)
         q_steps_max_per = plot_CDF_quantiles(hh=hh, ax=ax, ls='-')
         x_steps_max_per = plot_CDF_xsteps(hh=hh, ax=ax, ls='--')
@@ -627,7 +694,7 @@ class SACCT_PPTX_Deck(object):
         ax = ax4
         ax.set_title('GPUmem_tot-per-GPU', size=16)
         ngpus = xx['NGPUs']
-        hh = ax.hist(xx['gpumem_tot']/(ngpus*hpc_lib.GB), bins=25, weights=xx['Elapsed']*xx['NGPUs'],
+        hh = ax.hist(GPU_eff_obj['gpumem_tot']/(ngpus*hpc_lib.GB), bins=25, weights=GPU_eff_obj['Elapsed']*GPU_eff_obj['NGPUs'],
                       cumulative=True, histtype='step', lw=3, density=True)
         q_steps_tot_per = plot_CDF_quantiles(hh=hh, ax=ax, ls='-')
         x_steps_tot_per = plot_CDF_xsteps(hh=hh, ax=ax, ls='--')
@@ -652,7 +719,8 @@ class SACCT_PPTX_Deck(object):
         #return fg
         return REP(cdfs_pathname, fg, q_steps_max, q_steps_tot, q_steps_tot_per)
     #
-    def slide_gpus_util_cdfs(self, SACCT_obj=None, SINFO_obj=None, use_existing_fig=False,
+    def slide_gpus_util_cdfs(self, GPU_eff_obj=None, SACCT_obj=None, SINFO_obj=None, 
+        use_existing_fig=False,
         nbins=25, fig_fname=None, verbose=False):
         # 
         '''
@@ -665,7 +733,7 @@ class SACCT_PPTX_Deck(object):
         #
         #if fig_fname is None or (not os.path.exists(fig_fname) or not_use_existing_fig):
         #fig_rep = self.fig_gpus_vram_cdfs(SACCT_obj=SACCT_obj, SINFO_obj=SINFO_obj, fig_fname=fig_fname)
-        fig_rep = self.fig_gpus_util_tot_cdfs(SACCT_obj=SACCT_obj, SINFO_obj=SINFO_obj, 
+        fig_rep = self.fig_gpus_util_tot_cdfs(GPU_eff_obj=GPU_eff_obj, SACCT_obj=SACCT_obj, SINFO_obj=SINFO_obj, 
             nbins=nbins, fig_fname=fig_fname)
         figpath = fig_rep.fig_path
         #Qs_max = fig_rep.quantiles_max
@@ -714,7 +782,6 @@ class SACCT_PPTX_Deck(object):
         #
         tf = bullets_text.text_frame
 
-        k_max=5
         font_pt=pptx.util.Pt(14)
         #p = tf.add_paragraph()
         p = tf.paragraphs[0]
@@ -751,7 +818,7 @@ class SACCT_PPTX_Deck(object):
         #
         ####
         Qs = Qs_tot_per
-        n_max = 4
+        #n_max = 4
         #for j, (x,q) in enumerate(zip(Qs[::-1],qs[::-1])):
         for j, (q,x,y) in enumerate(Qs[::-1]):
             if j>=n_max:
@@ -764,7 +831,7 @@ class SACCT_PPTX_Deck(object):
             p.level = 1
         #
     #
-    def slide_gpus_vram_cdfs(self, SACCT_obj=None, SINFO_obj=None, use_existing_fig=False, fig_fname=None,
+    def slide_gpus_vram_cdfs(self, GPU_eff_obj=None, SACCT_obj=None, SINFO_obj=None, use_existing_fig=False, fig_fname=None,
              nbins=25, verbose=False):
         # 
         '''
@@ -777,7 +844,7 @@ class SACCT_PPTX_Deck(object):
         #
         #if fig_fname is None or (not os.path.exists(fig_fname) or not_use_existing_fig):
         #fig_rep = self.fig_gpus_vram_cdfs(SACCT_obj=SACCT_obj, SINFO_obj=SINFO_obj, fig_fname=fig_fname)
-        fig_rep = self.fig_gpus_vram_tot_cdfs(SACCT_obj=SACCT_obj, SINFO_obj=SINFO_obj, 
+        fig_rep = self.fig_gpus_vram_tot_cdfs(GPU_eff_obj=GPU_eff_obj, SACCT_obj=SACCT_obj, SINFO_obj=SINFO_obj, 
             nbins=nbins, fig_fname=fig_fname)
         figpath = fig_rep.fig_path
         #Qs_max = fig_rep.quantiles_max
@@ -834,7 +901,6 @@ class SACCT_PPTX_Deck(object):
         #
         tf = bullets_text.text_frame
 
-        k_max=5
         font_pt=pptx.util.Pt(14)
         #p = tf.add_paragraph()
         p = tf.paragraphs[0]
@@ -921,7 +987,7 @@ class SACCT_PPTX_Deck(object):
 
                              
     def slide_cpus_pie_and_cdf(self, SACCT_obj=None, SINFO_obj=None,
-         group_by='Account', cpus_col='NCPUS', group_data=None, sum_data=None, fig_fname=None,
+         group_by='Account', cpus_col='NCPUS', group_data=None, sum_data=None, fig_fname=None, k_max=5,
          verbose=False, do_save=False):
          #, report_type_description=None): 
         '''
@@ -968,7 +1034,7 @@ class SACCT_PPTX_Deck(object):
         pi_cpuh = hpc_lib.get_pie_slices(sum_data=sum_data, slice_data=group_data)
         pi_cpuh_lbls = pi_cpuh['name'].astype(str)
         pi_cpuh_vls  = pi_cpuh['value'].astype(str)
-
+        #
         fg = plt.figure(figsize=(8,16))
         ax1 = fg.add_subplot(2,1,1)
         ax2 = fg.add_subplot(2,1,2)
@@ -1066,29 +1132,43 @@ class SACCT_PPTX_Deck(object):
         # bullets_text.top=top
         #
         tf = bullets_text.text_frame
-
-        k_max=5
+        #
         font_pt=pptx.util.Pt(16)
         #p = tf.add_paragraph()
         p = tf.paragraphs[0]
-        p.text = f"Top {k_max} active {group_by}s"
+        #
+        k_max_actual = len(pi_cpuh['value'])
+        p.text = f"Top {min(k_max, k_max_actual)} active {group_by}s"
+        #p.text = f"Most active {group_by}s"
         p.alignment = PP_ALIGN.LEFT
         p.level = 0
         p.font.bold = True
         #p.bullet.type = pptx.enum.text.MSO_BULLET_SYMBOL_NONE
-
+        #
+        # sorting index:
         ix_cpuh = numpy.argsort(pi_cpuh['value'])[::-1]
         total_cpuh = numpy.sum(pi_cpuh['value'])
         for k, (cpuh,nm) in enumerate(zip(pi_cpuh['value'][ix_cpuh],pi_cpuh['name'][ix_cpuh])):
+            #
+            # only print entries with >0 time:
+            if k>0 and cpuh==0.:
+                # this can be "break", because it's sorted, but 'coninue' is more robust
+                #. and won't cost much (lists should be short)
+                continue
             if hasattr(nm, 'decode'):
                 nm = nm.decode()
             print(f'**[{k}] {nm}: {cpuh}')
-            if k>=k_max: break
             #
             p = tf.add_paragraph()
             p.text = f"{nm}: {cpuh:,.2f} {cpu_str}-hrs ({100.*cpuh/total_cpuh:.2f}%)"
             p.alignment = PP_ALIGN.LEFT
             p.level = 1
+            #
+            if k>=k_max: break
+        p = tf.add_paragraph()
+        p.text = f'Total: {numpy.sum(cpuh)}-hrs'
+        p.alignment = PP_ALIGN.LEFT
+        p.level = 1
 
         # Quantiles:
         p.text = f"Quantiles:"
@@ -1125,6 +1205,7 @@ class SACCT_PPTX_Deck(object):
         #
         #@ cpus_col: quick hack of a way to switch to cpus_col='NGPUs'. For anything more fancy,
         # substitute SACCT_obj, or submit an entire CPU_HOURS_data vector.
+        #
         '''
         SACCT_obj = SACCT_obj or self.SACCT_obj
         
@@ -1235,6 +1316,7 @@ class SACCT_PPTX_Deck_Partition(SACCT_PPTX_Deck):
         super().__init__(*args, **kwargs)
         self.report_type = "partition"
         self.title_pic_path = 'pptx_templates/IMG_4653.jpeg'
+        
 
     def main(self, verbose=False):
         '''
@@ -1253,7 +1335,8 @@ class SACCT_PPTX_Deck_Partition(SACCT_PPTX_Deck):
         a_a          = self.slide_agenda()
         node_class_summary = self.slide_node_class_summary()
         cpu1         = self.slide_active_cpus()
-        cpu_2        = self.slide_active_cpus(gpu_jobs=False)
+        if self.have_gpus:
+            cpu_2        = self.slide_active_cpus(gpu_jobs=False)
         pie_cdf_cpus = self.slide_cpus_pie_and_cdf(SACCT_obj=None, SINFO_obj=None,
                 group_by='Account', cpus_col='NCPUS', fig_fname=None, group_data=None, sum_data=None)
         topos        = self.slide_jobs_topologies()
@@ -1262,14 +1345,32 @@ class SACCT_PPTX_Deck_Partition(SACCT_PPTX_Deck):
         # TODO: Add a "GPUs" intra-deck title slide
         #total_cpu_days = numpy.sum(self.SACCT_obj['NCPUS']*self.SACCT_obj['Elapsed'])
         #total_gpu_days = numpy.sum(self.SACCT_obj['NGPUs']*self.SACCT_obj['Elapsed'])
-        if numpy.sum(self.SACCT_obj['NGPUs']*self.SACCT_obj['Elapsed'])>0:
+        if self.have_gpus:
+            gpus_section = self.slide_section_title(text_1=f'GPU Activity', text_2 = f'Partition: {self.SACCT_obj.partition}', pic_path=self.gpu_section_pic_path)
             gpus_activity = self.slide_active_cpus(cpu_jobs=False, gpu_jobs=True, cpu_col='NGPUs')
             pie_cdf_gpus = self.slide_cpus_pie_and_cdf(SACCT_obj=None, SINFO_obj=None,
                     group_by='Account', cpus_col='NGPUs', fig_fname=None, group_data=None, sum_data=None)
             #
-            # These are super memory expensive. We need to re-tool.
-            # vram_rep = self.slide_gpus_vram_cdfs(SACCT_obj=None, SINFO_obj=None, use_existing_fig=False, nbins=25)
-            # gpu_util_rep = self.slide_gpus_util_cdfs(nbins=25)
+            # These are super memory expensive. We have re-tooled. There are two new
+            #. objects: GPU_obj() extracts TRESUtilizeIn_{min, ave, max, tot} data for
+            #  only GPU rows/jobIDs, then GPU_TRES_efficiency_masher() mashes together
+            #  SACCT_, SINFO_, and GPU_obj.
+            # We want a way to compute that only when we need it, but also hafe that
+            # code in only one place, nominally the base-class constructor? or we just
+            # require that "masher" object or the GPU_obj (which is the hard part) are passed?
+            #
+            # GPU efficiency slides
+            if self.do_gpu_efficiency:
+                # get SINFO based on all unique nodes? WE shojld not need this for a --partition report
+                #
+                # NOTE: GPU_usage_obj might not filter non-gpu jobs. _efficiency_masher will, but GPU_usage_obj
+                #  is the slow part, so add an index here:
+                ix = numpy.logical_and(self.SACCT_obj['NGPUs']>0, self.SACCT_obj['Elapsed']>0.)
+                GPU_eff_obj = gep.GPU_SACCT_efficiency_masher(SACCT_obj=self.SACCT_obj[ix], \
+                        SINFO_obj=self.SINFO_obj, do_max=True, do_tot=True)
+                vram_rep = self.slide_gpus_vram_cdfs(GPU_eff_obj=GPU_eff_obj, SACCT_obj=None, SINFO_obj=None, use_existing_fig=False, nbins=25)
+                gpu_util_rep = self.slide_gpus_util_cdfs(GPU_eff_obj=GPU_eff_obj, nbins=25)
+                
         
         self.save()
 
@@ -1471,192 +1572,6 @@ class SACCT_PPTX_Deck_Partition(SACCT_PPTX_Deck):
         return node_classes
 
 
-    #
-# Yoder 9 Oct 2026: Move slide_activate_cpus() to base class.
-#     def slide_active_cpus(self, SACCT_obj=None, SINFO_obj=None, with_trendline=True,
-#           cpu_jobs=True, gpu_jobs=True, plot_max=True, cpu_col='NCPUS', do_save=False):
-#         '''
-#         # TODO: is this Partition scope, or should it move to the parent/base  class?
-#         #
-#         # TODO: slide not handling CPUs vs GPUs correctly. When CPU_col is GPUs (or equivalent),
-#         #. use GPUs as CPU currency, etc.
-#         #
-#         # computes and plots timeseries of active CPUs. Includes all CPUs, as opposed to CPU-only jobs
-#         # or CPUs supporting GPU jobs.
-#         # @with_trendline: include a simple LSQ based trendline over the reporting period.
-#         '''
-#         #
-#         # First, do the computing. We'll do all the slide() things at the end.
-#         #
-#         SACCT_obj = SACCT_obj or self.SACCT_obj
-#         SINFO_obj = SINFO_obj or self.SINFO_obj
-#         img_path = self.img_path
-#         #
-#         # this is going to be a little bit spaghetti-like, but let's just split two types of reports,
-#         #. CPU and GPU. Note that CPU then has three sub-types: All jobs (CPU + GPU), CPU-only, GPU-only.
-#         #  we'll probably never run CPU analysis on GPU only jobs... but we might, in order to optimize
-#         #  GPU server designs.
-#         #
-#         # Since the principal purpose of this function is to make a PPTX slide, a little bit of sloppy
-#         #. business-rules code will just have to suffice, I think.
-#         #
-#         # For now, just set a type. If we end up with a larger variety of slice types, we'll so something
-#         #. more sophisticated here. Note that this will only handle the cosmetic matters. The actual
-#         #. selection of the GPUs col, for analysis, is achieved by setting cpu_col='GPUs'. We might
-#         #. hack that here...
-#         cpu_type = 'cpu'
-#         cpu_str = 'CPU'
-#         if cpu_col.lower().startswith('ngpu'):
-#             # allow flexibility here, and for this col to be more of a "cpu type" switch, rather than col-name.
-#             cpu_type = 'gpu'
-#             # cpu_col='GPUs'.  # do we want to force this? we're calling it a _col, so allow it to be defined here.
-#             # but let's force cpu_job= and gpu_jobs=
-#             cpu_jobs = False
-#             gpu_jobs = True
-#             cpu_str = 'GPU'
-#         #
-#         if not SINFO_obj is None and plot_max:
-#             n_cpu_cpus_max = 0
-#             n_gpu_cpus_max = 0
-#             if cpu_type == 'cpu':
-#                 if cpu_jobs:
-#                     n_cpu_cpus_max = SINFO_obj.total_cpu_cpus
-#                 if gpu_jobs:
-#                     n_gpu_cpus_max = SINFO_obj.total_gpu_cpus
-#                 n_cpus_total = n_cpu_cpus_max + n_gpu_cpus_max
-#                 #
-#             if cpu_type == 'gpu':
-#                 n_cpus_total = SINFO_obj.total_gpus
-
-#         # returns a dataclass object
-#         # filter report for gpu/cpu with @jobs_summary paramenter:
-#         js = SACCT_obj.jobs_summary
-#         # my brain is fried; let's just game out this index, then apply logic.
-#         #ix_cpu_gpu = numpy.logical_or(numpy.logical_and(ds['NGPUs']>0, gpu_jobs), numpy.logical_and(ds['NGPUs']==0, cpu_jobs))
-#         ix_gpu = numpy.logical_and(js['NGPUs']>0,  numpy.array([gpu_jobs for _ in js]) )    # these are GPU jobs AND we include GPU jobs
-#         ix_cpu = numpy.logical_and(js['NGPUs']==0, numpy.array([cpu_jobs for _ in js]))    # these are CPU jobs AND we include CPU jobs
-#         js = js[numpy.logical_or(ix_gpu, ix_cpu)]
-#         #
-#  #       rep_cpu_lc = SACCT_obj.report_activecpus_jobs_layercake_and_CDFs(group_by='Partition',
-#  #        trendline=with_trendline, cpu_max=(n_cpus_max + n_gpus_max))
-#         rep_cpu_lc = SACCT_obj.report_activecpus_jobs_layercake_and_CDFs(group_by='Partition',
-#              trendline=with_trendline, cpu_max=n_cpus_total, jobs_summary=js,
-#              cpu_col=cpu_col, cpu_lbl_str=f'{cpu_str.upper()}s')
-
-#         #
-#         # plot total CPUs in partition. Also, subtract CPUs associated with GPUs. For now, this is just
-#         #. something we know. we will need to work harder to get it from data.
-#         fg = rep_cpu_lc.fig
-#         if cpu_jobs and gpu_jobs:
-#             jobs_str = "CPU and GPU jobs"
-#         if cpu_jobs and not gpu_jobs:
-#             jobs_str = "CPU-only jobs"
-#         if gpu_jobs and not cpu_jobs:
-#             jobs_str = "GPU jobs"
-#         fg.suptitle(f'Active Jobs and {cpu_str.upper()}s: {jobs_str}', size=16)
-
-#         ax = fg.axes[0]
-#         ln = ax.lines[0]
-#         x_max_cpus = numpy.array([ax.lines[0].get_xdata()[0], ax.lines[0].get_xdata()[-1]])
-#         #
-#         # max CPUs: Only meaningful if there is some sort of dedicated partition.
-#         if not SINFO_obj is None and plot_max:
-#             #n_cpus_max = 0
-#             #n_gpus_max = 0    # gpu-cpus, not number of GPUs...
-#             ax.plot( x_max_cpus, numpy.ones(2)*n_cpus_total, ls='--', lw=3., color='m',
-#                   label=f'{cpu_str.upper()}s')
-#             # if cpu_jobs:
-#             #     #n_cpus_max = SINFO_obj.total_cpu_cpus
-#             #     ax.plot( x_max_cpus, numpy.ones(2)*n_cpus_total, ls='--', lw=3.,
-#             #     color='m', label='CPUs')
-#             # if gpu_jobs:
-#             #     #n_gpus_max = SINFO_obj.total_gpu_cpus
-#             #     x_max_cpus = numpy.array([ax.lines[0].get_xdata()[0], ax.lines[0].get_xdata()[-1]])
-#             #     ax.plot( x_max_cpus, numpy.ones(2)*(n_cpus_total), ls='--', lw=3.,
-#             #         color='r', label='+GPUs') 
-#         #
-#         ax.legend(loc='upper left')
-#         img_filepath = os.path.join(img_path, f'active_{cpu_str}_quant.jpg')
-#         fg.savefig(img_filepath)
-#         #
-#         # Now do the slide...
-#         prs = self.pptx_report
-#         slide = prs.slides.add_slide(prs.slide_layouts[1])
-#         #slide = prs.slides.add_slide(prs.slide_layouts[8])
-#         #
-#         title_slide = slide.shapes.title
-#         #slide.shapes.title.text = f"{partition.upper()} Active CPUs and Jobs\n(jobs_str)"
-#         title_slide.text = f"Active {cpu_str}s and Jobs, {jobs_str}, {self.cluster_name}.{SACCT_obj.partition} Partition"
-#         #
-#         # figure:
-#         margin_top  = self.margin_top + .25
-#         margin_left = self.margin_left + .35
-#         #
-#         left_text = pptx.util.Inches(margin_left)
-#         top_text  = pptx.util.Inches(margin_top + .15*self.slide_height_eff)
-#         width_text = pptx.util.Inches(.4* self.slide_width_eff)
-#         height_text = pptx.util.Inches(self.slide_height_eff - .5)
-#         #
-#         left_pic  = left_text + width_text + pptx.util.Inches(.1)
-#         width_pic = pptx.util.Inches(self.slide_width - .25) - left_pic
-#         top_pic = top_text
-#         height_pic = pptx.util.Inches(self.slide_height - .5) - top_pic
-#         #
-#         #left = pptx.util.Inches(4)
-#         #top = pptx.util.Inches(2)
-#         #height = pptx.util.Inches(4.75)
-#         pic = slide.shapes.add_picture(img_filepath, left_pic, top_pic, height=height_pic, width=width_pic)
-#         #
-#         bullets_text   = slide.shapes.placeholders[1]
-#         bullets_text.left    = left_text
-#         bullets_text.width   = width_text
-#         bullets_text.top     = top_text
-#         bullets_text.height  = height_text
-#         #
-#         tf = bullets_text.text_frame
-#         font_pt=pptx.util.Pt(18)
-#         #
-#         p = tf.add_paragraph()
-#         p.text = f"Top: Time number of active/reserved {cpu_str}s and jobs (time series)"
-#         p.alignment = PP_ALIGN.LEFT
-#         p.level = 0
-#         #
-#         p = tf.add_paragraph()
-#         p.text = f"Bottom: Cumulative distribution of active/reserved {cpu_str}s"
-#         p.alignment = PP_ALIGN.LEFT
-#         p.level = 0
-#         #
-#         p = tf.add_paragraph()
-#         p.text = f"Quantiles ({(n_cpus_total):,} total {cpu_str}): "
-#         p.alignment = PP_ALIGN.LEFT
-#         p.level = 0
-#         #
-#         # NOTE: We'e asking for errors/exceptions when n_cpus_total is not defined, but maybe
-#         #. fix it later. Right now, this is in a partition-specific class.
-#         for k, (q,Q) in enumerate(rep_cpu_lc.Qs_cpus[::-1]):
-#             p = tf.add_paragraph()
-#             p.text = f"{int(100*q)}th: {Q:,.1f} {cpu_str} ({100*(Q/n_cpus_total):.2f}%)"
-#             p.alignment = PP_ALIGN.LEFT
-#             p.level = 1
-#         #p = tf.add_paragraph()
-#         #p.text = f"90th pctl, CPUS: {rep_cpu_CPU_jobs.qs_cpus[-1]:,.2f}/{n_cpus_only_serc:,} ({100*(rep_cpu_CPU_jobs.qs_cpus[-1]/n_cpus_only_serc):.2f}%)"
-#         #p.alignment = PP_ALIGN.LEFT
-#         #p.level = 0
-
-#         if with_trendline:
-#             p = tf.add_paragraph()
-#             p.text = f"6 month trend: {'+' if rep_cpu_lc.trend_cpus >=0 else '-'} {rep_cpu_lc.trend_cpus:.2f} cpus/day"
-#             p.alignment = PP_ALIGN.LEFT
-#             p.level = 0
-
-#         for p in tf.paragraphs[1:]:
-#             p.runs[0].font.size = font_pt
-
-#         if do_save:
-#             prs.save(report_pathname)
-
-#         return rep_cpu_lc
-#
 #
 class SACCT_PPTX_Deck_Group(SACCT_PPTX_Deck):
     def __init__(self, *args, **kwargs):
@@ -1677,14 +1592,21 @@ class SACCT_PPTX_Deck_Group(SACCT_PPTX_Deck):
         #
         # TODO handle null cases (eg, partition with no GPUs skips GPU slides) more completely.
         #. either do not run the slides, or sub "No GPUs", or handle in the slide generation script... or both?
+        # 2026-12-01 yoder: adding plot_max=False to slide_active_cpus() calls. For a group-type report, this (usually) does
+        #    not make sense, since the number of available cpus/gpus will be drawn from all partitions in SINFO (all partitions
+        #.  that group uses)
+        have_gpus = self.have_gpus
         t_s          = self.slide_title()
         a_a          = self.slide_agenda()
         sl_members   = self.slide_group_membership()
-        cpu1         = self.slide_active_cpus()
-        if numpy.sum(self.SACCT_obj['NGPUs']*self.SACCT_obj['Elapsed'])>0:
-            cpu_2        = self.slide_active_cpus(gpu_jobs=False)
+        cpu1         = self.slide_active_cpus(plot_max=False)
+        if self.have_gpus:
+            # do "CPU-only jobs"
+            cpu_2        = self.slide_active_cpus(gpu_jobs=False, plot_max=False)
+        #
         pie_cdf_cpus = self.slide_cpus_pie_and_cdf(SACCT_obj=None, SINFO_obj=None,
-                group_by='Partition', cpus_col='NCPUS', fig_fname=None, group_data=None, sum_data=None)
+                group_by='Partition', cpus_col='NCPUS', fig_fname=None, group_data=None,
+                 sum_data=None)
         # Add partition use summary (Pie, CDF?)
         topos        = self.slide_jobs_topologies()
         #
@@ -1692,15 +1614,22 @@ class SACCT_PPTX_Deck_Group(SACCT_PPTX_Deck):
         # TODO: Add a "GPUs" intra-deck title slide
         #total_cpu_days = numpy.sum(self.SACCT_obj['NCPUS']*self.SACCT_obj['Elapsed'])
         #total_gpu_days = numpy.sum(self.SACCT_obj['NGPUs']*self.SACCT_obj['Elapsed'])
-        if numpy.sum(self.SACCT_obj['NGPUs']*self.SACCT_obj['Elapsed'])>0:
-            gpus_activity = self.slide_active_cpus(cpu_jobs=False, gpu_jobs=True, cpu_col='NGPUs')
-
+        if self.have_gpus:
+            gpus_section = self.slide_section_title(text_1=f'GPU Activity', text_2 = f'Group: {self.SACCT_obj.group}', pic_path=self.gpu_section_pic_path)
+            gpus_activity = self.slide_active_cpus(cpu_jobs=False, gpu_jobs=True, cpu_col='NGPUs', plot_max=False)
             pie_cdf_gpus = self.slide_cpus_pie_and_cdf(SACCT_obj=None, SINFO_obj=None,
                     group_by='Partition', cpus_col='NGPUs', fig_fname=None, group_data=None, sum_data=None)
             #
-            # These are super memory expensive. We need to re-tool.
-            # vram_rep = self.slide_gpus_vram_cdfs(SACCT_obj=None, SINFO_obj=None, use_existing_fig=False, nbins=25)
-            # gpu_util_rep = self.slide_gpus_util_cdfs(nbins=25)
+            if self.do_gpu_efficiency:
+                # get SINFO based on all unique nodes? WE shojld not need this for a --partition report
+                #
+                # NOTE: GPU_usage_obj might not filter non-gpu jobs. _efficiency_masher will, but GPU_usage_obj
+                #  is the slow part, so add an index here:
+                ix = numpy.logical_and(self.SACCT_obj['NGPUs']>0, self.SACCT_obj['Elapsed']>0.)
+                GPU_eff_obj = gep.GPU_SACCT_efficiency_masher(SACCT_obj=self.SACCT_obj[ix], \
+                        SINFO_obj=self.SINFO_obj, do_max=True, do_tot=True)
+                vram_rep = self.slide_gpus_vram_cdfs(GPU_eff_obj=GPU_eff_obj, SACCT_obj=None, SINFO_obj=None, use_existing_fig=False, nbins=25)
+                gpu_util_rep = self.slide_gpus_util_cdfs(GPU_eff_obj=GPU_eff_obj, nbins=25)
         
         self.save()
 
@@ -1812,7 +1741,15 @@ class SACCT_PPTX_Deck_Group(SACCT_PPTX_Deck):
         #SACCT_obj = SACCT_obj or self.SACCT_obj
         img_path = self.img_path
         #
-        group_members = numpy.unique(self.SACCT_obj[['User', 'Group']])
+        SO=self.SACCT_obj
+        # probably, we should call for unique(SO['User']) and fill in GROUP later,
+        # but this could catch a corner case where somebody switches groups.won't hurt to show it.
+        group_members, inv_indices = numpy.unique(self.SACCT_obj[['User', 'Group']], return_inverse=True)
+        all_cpu_hours = 24.*SO['Elapsed']*SO['NCPUS']
+        all_gpu_hours = 24.*SO['Elapsed']*SO['NGPUs']
+        #
+        cpu_hours_by_user = numpy.bincount(inv_indices, weights=all_cpu_hours)
+        gpu_hours_by_user = numpy.bincount(inv_indices, weights=all_gpu_hours)
         # 
         #
         # the slide:
@@ -1840,67 +1777,64 @@ class SACCT_PPTX_Deck_Group(SACCT_PPTX_Deck):
         slide.shapes.title.height = title_height
         #tf.paragraphs[0].font.color.rgb = pptx.dml.color.RGBColor(0x2E, 0x2D, 0x29)
         #
-        
-        # # -- table --
-        # rows = node_classes
-        # cols = node_classes.dtype.names
-        # #
-        # n_data_rows = len(rows)
-        # n_rows = n_data_rows + 2  # header + data + totals
-        # n_cols = len(cols)
-        # #
-        # #table_left = pptx.util.Inches(self.margin_left + .25) #title_left
-        # table_left = title_left
-        # #table_top = title_top + title_height + Inches(.5)
-        # table_top = pptx.util.Inches(self.margin_top + .15*self.slide_height_eff)
-        # table_width = title_width
-        # table_height = pptx.util.Inches(self.slide_height - .25 - self.margin_bottom) - table_top
-    
-        # graphic_frame = slide.shapes.add_table(
-        #     n_rows, n_cols, table_left, table_top, table_width, table_height
-        #     )
-        # table = graphic_frame.table
-    
-        # # column widths: give the node-class name more room
-        # table.columns[0].width = int(table_width * 0.35)
-        # remaining = table_width - table.columns[0].width
-        # for i in range(1, n_cols):
-        #     table.columns[i].width = int(remaining / (n_cols - 1))
-        # #
-        # # header row
-        # for c, name in enumerate(cols):
-        #     _style_cell(table.cell(0, c), name, bold=True,
-        #                 font_color=HEADER_FONT, fill_color=HEADER_FILL, size=15)
-        # #
-        # # data rows
-        # total_nodes = total_cores = total_gpus = 0
-        # for r, row in enumerate(rows, start=1):
-        #     node_class, n_nodes, n_cores, n_gpus = row
-        #     total_nodes += n_nodes
-        #     total_cores += n_cores
-        #     total_gpus += n_gpus
-        #     fill = ROW_FILL if r % 2 else ROW_ALT_FILL
-        #     _style_cell(table.cell(r, 0), node_class, fill_color=fill,
-        #                 align=PP_ALIGN.LEFT)
-        #     _style_cell(table.cell(r, 1), n_nodes, fill_color=fill)
-        #     _style_cell(table.cell(r, 2), n_cores, fill_color=fill)
-        #     _style_cell(table.cell(r, 3), n_gpus, fill_color=fill)
-        # #
-        # # totals row
-        # total_row_idx = n_rows - 1
-        # _style_cell(table.cell(total_row_idx, 0), "Total", bold=True,
-        #             fill_color=TOTAL_FILL, align=PP_ALIGN.LEFT)
-        # _style_cell(table.cell(total_row_idx, 1), total_nodes, bold=True,
-        #             fill_color=TOTAL_FILL)
-        # _style_cell(table.cell(total_row_idx, 2), total_cores, bold=True,
-        #             fill_color=TOTAL_FILL)
-        # _style_cell(table.cell(total_row_idx, 3), total_gpus, bold=True,
-        #             fill_color=TOTAL_FILL)
-    
-        # #return slide
-        # return group_members
-
-        return None
+        # Add table HERE: with [user, group, cpu-hours, gpu-hours]
+        cols = ['User', 'Group', 'CPU-hours', 'GPU-hours']
+        # sort rows by CPU-hours, descending (heaviest users first):
+        row_order = numpy.argsort(cpu_hours_by_user)[::-1]
+        #
+        n_data_rows = len(group_members)
+        n_rows = n_data_rows + 2  # header + data + totals
+        n_cols = len(cols)
+        #
+        table_left = title_left
+        table_top = pptx.util.Inches(self.margin_top + .15*self.slide_height_eff)
+        table_width = title_width
+        table_height = pptx.util.Inches(self.slide_height - .25 - self.margin_bottom) - table_top
+        #
+        graphic_frame = slide.shapes.add_table(
+            n_rows, n_cols, table_left, table_top, table_width, table_height
+            )
+        table = graphic_frame.table
+        #
+        # column widths: give User and Group a bit more room
+        table.columns[0].width = int(table_width * 0.30)
+        table.columns[1].width = int(table_width * 0.30)
+        remaining = table_width - table.columns[0].width - table.columns[1].width
+        for i in range(2, n_cols):
+            table.columns[i].width = int(remaining / (n_cols - 2))
+        #
+        # shrink font for long member lists so the table has a chance of fitting on the slide.
+        body_size = 14 if n_rows <= 12 else max(8, int(14 - .3*(n_rows - 12)))
+        #
+        # header row
+        for c, name in enumerate(cols):
+            _style_cell(table.cell(0, c), name, bold=True,
+                        font_color=HEADER_FONT, fill_color=HEADER_FILL, size=body_size + 1)
+        #
+        # data rows
+        for r, k in enumerate(row_order, start=1):
+            user, group = group_members[k]
+            if isinstance(user, bytes):  user = user.decode()
+            if isinstance(group, bytes): group = group.decode()
+            #
+            fill = ROW_FILL if r % 2 else ROW_ALT_FILL
+            _style_cell(table.cell(r, 0), user, fill_color=fill, align=PP_ALIGN.LEFT, size=body_size)
+            _style_cell(table.cell(r, 1), group, fill_color=fill, align=PP_ALIGN.LEFT, size=body_size)
+            _style_cell(table.cell(r, 2), f'{cpu_hours_by_user[k]:,.1f}', fill_color=fill, size=body_size)
+            _style_cell(table.cell(r, 3), f'{gpu_hours_by_user[k]:,.1f}', fill_color=fill, size=body_size)
+        #
+        # totals row
+        total_row_idx = n_rows - 1
+        _style_cell(table.cell(total_row_idx, 0), "Total", bold=True,
+                    fill_color=TOTAL_FILL, align=PP_ALIGN.LEFT, size=body_size)
+        _style_cell(table.cell(total_row_idx, 1), f'{len(numpy.unique(group_members["Group"]))} group(s)',
+                    bold=True, fill_color=TOTAL_FILL, align=PP_ALIGN.LEFT, size=body_size)
+        _style_cell(table.cell(total_row_idx, 2), f'{numpy.sum(cpu_hours_by_user):,.1f}', bold=True,
+                    fill_color=TOTAL_FILL, size=body_size)
+        _style_cell(table.cell(total_row_idx, 3), f'{numpy.sum(gpu_hours_by_user):,.1f}', bold=True,
+                    fill_color=TOTAL_FILL, size=body_size)
+        #
+        return group_members
 #
 #
 # these constants go with the _style_cell() functionn below, , part of slide_node_class_summary()  above.

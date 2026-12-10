@@ -443,14 +443,25 @@ class SACCT_data_handler(object):
     #  containers.
     attributes={}
     #
-    # Yoder 2025-11-3: Add pram to exclude pending or running jobs based on End Date field. We have in the past used
-    #. STATE=COMPLETE, but this excludes failed jobs, which can amount to A LOT of compute time.
+    # TODO: Yoder 2026-11-18: Add pram to exclude pending or running jobs based on End Date field. We have in the past used
+    #. STATE=COMPLETE, but this excludes failed jobs, which can amount to A LOT of compute time. Two ways to do this:
+    #   1) --state=--state=RUNNING,COMPLETED,FAILED,CANCELLED,TIMEOUT,OUT_OF_MEMORY
+    #     This would be the right way to do it, but it is not 100% reliable or time-robust.
+    #     It is the kind of solution an LLM would recommend, but I think it excludes multiple cases,
+    #     including CANCELLED != CANCELED_BY_{jobid],
+    #     other --state values the next version of SLURM might come up with.
+    #    2) Get everything, then filter. We should be able to explicitly filter on STATE=='PENDING', but I always have bad
+    #      luck with that and cannot explain why. Instead, filter on something like [ELAPSED>0]
+    #      Which is what we'll do today; see include_pending, then a filter in the data fetch/summary part, or
+    #      maybe just a filter after the fact.
+    #   , include_pending=False
+    #
     # Yoder 2026-08-04 yoder:
     #. adding self.skip_cols_h5 , to avoid writing long string cols to HDF5 -- which makes HDF5 so big...
     #
     def __init__(self, data_file_name=None, delim='|', max_rows=None, types_dict=None, chunk_size=1000, n_cpu=None,
                  n_points_usage=1000, verbose=0, keep_raw_data=False, h5out_file=None, qs_default=[.25,.5,.75,.9],
-                 skip_cols_h5=None,
+                 skip_cols_h5=None, include_pending=False, include_running=True,
                  **kwargs):
         '''
         # handler object for sacct data.
@@ -494,14 +505,18 @@ class SACCT_data_handler(object):
         self.RH = {h:k for k,h in enumerate(self.headers)}
         self.calc_summaries()
         #
-#         # yoder 2025-11-3: Filter out None End dates?
-#.        #.  or maybe filter out no start_date?
-#.        # I think we already filter out Pending, so this would just be running jobs, which we have typically left
-#.        # in place intentionally. remaining multi-partition jobs will be either cancelled before runtime or arrays?
-#         # this is a bit of a sloppy hack right now; maybe we just do this at runtimne.
-#         if False:
-#             if exclude_pending_and_running:
-#                 self.jobs_summary = self.jobs_summary[ numpy.logical_or([x is None for x in self.jobs_summary['End']], numpy.isnan(self.jobs_summary['End'])
+        if not include_pending:
+            # implicit:
+            self.jobs_summary = self.jobs_summary[self.jobs_summary['Elapsed']>0.]
+            # explicit:
+            #self.jobs_summary = self.jobs_summary[self.jobs_summary['State']=='PENDING']
+        #
+        if not include_running:
+            # explicit:
+            #self.jobs_summary = self.jobs_summary[self.jobs_summmary['STATE']=='RUNNING']
+            # implicit:
+            self.jobs_summary = self.jobs_summary[np.where(self.jobs_summmary['End'] != None)[0]]
+            
         #
         self.attributes['h5out_file'] = h5out_file
         self.attributes['RH'] = self.RH
@@ -554,6 +569,9 @@ class SACCT_data_handler(object):
     #  Also gather gres/gpumem and gres/gpuutil from 
     def get_TRESUsageIn_data(self, jobs_summary=None, TUI_min=None, TUI_ave=None, TUI_max=None, TUI_tot=None):
         '''
+        # NOTE: I think most or all of this functionality has been moved to a separate class, as per the compute
+        # requirements of the job exploding.
+        #
         # @jobs_sumamry: jobs_sumamry table/array. Read only for default values.
         # @tresin_{min,ave,max}: TRESIn_{} data. If not using default from default or provided jobs_summary,
         #. these are columns of data.
@@ -671,10 +689,32 @@ class SACCT_data_handler(object):
 
         return gpu_data_array
     #
+    # TODO (Nov 2026):
+    #. SEE gpu_efficiency.py, then the GPU_usage_obj() classes. All of the TRESUsageIN{}
+    #. computations need to be revised. Meshing that into the general fetch_SACCT(), etc. tunred
+    #. out to be extremely memory and compute intensive, because it pulls large string-like data
+    #  which is big by itself, but then starts hitting SACCT return limits, so the query gets 
+    #. broken into smaller date ranges, which has lots of redundancy... so the ~20GB job blows
+    #. up to a 100+GB job.
+    # So, we now have a separate GPU_usage_obj() that collects and parses the GPU_mem and
+    # GPU_uitl fields and runs against only GPU jobs. TODO:
+    #. - add GPU_eff_obj input
+    #. - determine whether to use the input, load with a SPP call, load with an MPP call,
+    #  load from HDF5
+    #. - subset and mash together SACCT_obj and GPU_eff_obj
+    #. - compute efficiency metrics.
+    
     #def GPU_efficiency(SACCT_obj=None, SINFO_obj=None, gpu_mem_col=None, gpu_util_col=None):
-    def GPU_efficiency(self, SINFO_obj=None, SACCT_obj=None,
-         do_mem_max=True, do_mem_tot=False, do_mem_ave=False, do_mem_min=False, do_sinfo=True):
+    def GPU_efficiency(self, SINFO_obj=None, SACCT_obj=None, GPU_obj=None,
+        do_max=True, do_tot=False, do_ave=False, do_min=False, do_sinfo=True):
+    #     do_mem_max=True, do_mem_tot=False, do_mem_ave=False, do_mem_min=False, do_sinfo=True):
         '''
+        # DEPRECATION: I think this can be deprecated and broken out into its own class or 
+        #. prodedural function. For one thing, the dependency is getting circular. We're in SACCT_obj;
+        #. we create or use a GPU_usage_obj(), which takes SACCT_Obj as an input.
+        #. We should just compute the efficiencies in GPU_obj. And basically all this does
+        # is compute GPU_obj, which we are asking for as an ipuut...
+
         # Compute GPU utilization and memory efficiency.
         # FUNCTIONAL NOTE: This function requires a SINFO_obj, which it can query itself, but will 
         #.  be the wrong SINFO_obj() if run on a system different than the original SACCT system.
@@ -711,6 +751,20 @@ class SACCT_data_handler(object):
         elif SINFO_obj is None  and (not do_sinfo):
             print(f'*** ** EXCEPTION: SINFO_obj not provided and/or do_sinfo = [{do_sinfo}]. Please provide a SINFO_obj or set do_sinfo=True')
             return None
+        #
+        if GPU_obj is None:
+            # TODO: cascade to 1) look for this as a class member, 2) Load from HDF5?
+            # 3) one CPU or parallel? but for now it is either provided
+            #. or we compute it.
+            # GPU_usage_obj:
+            # (self, SINFO_obj=None, jobIDs=[], do_min=False, do_ave=False, do_max=False, do_tot=True,
+            #.  skip_extern=True, sacct_delim='~~', terminal_string='terminating',TRES_size=150,
+            #.   NList_size=100,job_id_size=40,gpu_sku_size=35, chunk_size=1000,
+            #    do_fetch=True, verbose=False)
+            jobids_gpu = SACCT_obj['JobID'][numpy.boolean_and(SACCT_obj['NGPUs']>0, SACCT_obj['Elapsed']>0.)]
+            kwargs_gpu_eff = {'SINFO_obj':SINFO_obj, 'job_ids':jobids_gpu, 'do_min':do_min, 'do_ave':do_ave, \
+                     'do_max':do_max, 'do_tot':do_tot}
+            GPU_obj = ggp.GPU_usage_selector(**kwargs_gpu_eff)
         #
         ix = (numpy.logical_and(SACCT_obj['NodeList'].astype(str) != '', SACCT_obj['NGPUs']>0) )
         #
@@ -853,9 +907,13 @@ class SACCT_data_handler(object):
         if len(self.jobs_summary)==0:
             return None
         #
-        self.cpu_usage = self.active_jobs_cpu(n_cpu=n_cpu, t_min=t_min, t_max=t_max, mpp_chunksize=min(int(len(self.jobs_summary)/n_cpu), chunk_size) )
-        self.weekly_hours = self.get_cpu_hours(bin_size=7, n_points=n_points_usage, t_min=t_min, t_max=t_max, n_cpu=n_cpu)
-        self.daily_hours = self.get_cpu_hours(bin_size=1, n_points=n_points_usage, t_min=t_min, t_max=t_max, n_cpu=n_cpu)
+        # TODO: do we use these pre-computed arrays? I think we also trigger them to compute. If we use this as a parallel
+        #  worker, this is a lot of wasted compute
+        #
+        # Let's skip these steps and see if something breaks.
+        #self.cpu_usage = self.active_jobs_cpu(n_cpu=n_cpu, t_min=t_min, t_max=t_max, mpp_chunksize=min(int(len(self.jobs_summary)/n_cpu), chunk_size) )
+        #self.weekly_hours = self.get_cpu_hours(bin_size=7, n_points=n_points_usage, t_min=t_min, t_max=t_max, n_cpu=n_cpu)
+        #self.daily_hours = self.get_cpu_hours(bin_size=1, n_points=n_points_usage, t_min=t_min, t_max=t_max, n_cpu=n_cpu)
         #
         return len(self.jobs_summary)
     #
@@ -919,12 +977,18 @@ class SACCT_data_handler(object):
             print(f'** now, write jobs_summary')
         #return None
         array_to_hdf5_dataset(input_array=nrf.repack_fields(self.jobs_summary[js_cols]), dataset_name='jobs_summary', output_fname=h5out_file, h5_mode='a')
-
+        #
+        # yoder 2026-11-19: write all datasets to HDF5? Or just selected "standard" ones.
+        #. In any case, let's make these specific cases conditional and decide later if
+        #. we need to keep them.
         if verbose:
             print(f'** Now write cpu_usage')
-        array_to_hdf5_dataset(input_array=self.cpu_usage, dataset_name='cpu_usage', output_fname=h5out_file, h5_mode='a')
-        array_to_hdf5_dataset(input_array=self.weekly_hours, dataset_name='weekly_hours', output_fname=h5out_file, h5_mode='a')
-        array_to_hdf5_dataset(input_array=self.daily_hours, dataset_name='daily_hours', output_fname=h5out_file, h5_mode='a')
+        for ds in ['cpu_usage', 'weekly_hours', 'daily_hours']:
+            if ds in self.__dict__.keys():
+                array_to_hdf5_dataset(input_array=self.__dict__[ds], dataset_name=ds, output_fname=h5out_file, h5_mode='a')
+        #array_to_hdf5_dataset(input_array=self.cpu_usage, dataset_name='cpu_usage', output_fname=h5out_file, h5_mode='a')
+        #array_to_hdf5_dataset(input_array=self.weekly_hours, dataset_name='weekly_hours', output_fname=h5out_file, h5_mode='a')
+        #array_to_hdf5_dataset(input_array=self.daily_hours, dataset_name='daily_hours', output_fname=h5out_file, h5_mode='a')
         #
 #        # TODO: also write metadata/attributes:
 #        # you'd think the best thing to do would be to make a datset for inptus, but then we have to structure
@@ -965,7 +1029,9 @@ class SACCT_data_handler(object):
         #
         if verbose:
             print(f'** DEBUG JS_cols: {jobs_summary.dtype.names}')
-        # 2026-07-27: add TRESUsageIn calc:
+        # 2026-07-26: add TRESUsageIn calc:
+        # TODO: Are we still doing this? TRESUSageIn is really expensive to collect and keep; we have nmoved this functionality 
+        # offline.
         tres_data = self.get_TRESUsageIn_data(jobs_summary=jobs_summary, TUI_min=None, TUI_ave=None, TUI_max=None, TUI_tot=None)
         #
         # we can't merge these directly, because they include 'O' string-like types. We can "fix" the dtypes,
@@ -2509,7 +2575,11 @@ class SACCT_data_direct(SACCT_data_handler):
             format_list += add_format_list
         format_string = ','.join(format_list)
         #
-        n_cpu = n_cpu or min(6, mpp.cpu_count() )
+        # The idea is to make this run well on non-HPC (scheduler managed) systems, but it leaves 
+        #  opportunity to oversubsribe. For most of the work this code does, oversubscribing a bit is not a big deal,
+        #  unless we start launching the class itself as a parallel worker, so let's dial back at lest to 2
+        #n_cpu = n_cpu or min(6, mpp.cpu_count() )
+        n_cpu = n_cpu or min(2, mpp.cpu_count() )
         #
         if not group is None:
             options += [('group', group)]
@@ -2764,12 +2834,22 @@ class SACCT_data_from_h5(SACCT_data_handler):
     #  for now, just reproduce a bunch of the __init__() function.
     #
     def __init__(self, h5in_file=None, h5out_file=None, types_dict=None, chunk_size=1000, n_cpu=None,
-    n_points_usage=1000, verbose=0, keep_raw_data=False):
+    n_points_usage=1000, verbose=0, keep_raw_data=False, jobs_sumamry_ds='jobs_summary', dsets_to_keep=None,
+    dsets_to_skip=None):
         #
-        n_cpu = n_cpu or 8
+        # I think we can afford to oversubscribe a little bit, if we have a single CPU allocation.
+        n_cpu = n_cpu or os.environ.get('OMP_NUM_THREADS',2)
+        #n_cpu = n_cpu or 2
+        #
+        # for jobs_summary, handle the case where the operator passes None thinking it will (now correctly...) trigger
+        #. the desired default behavior:
+        jobs_sumamry_ds = jobs_sumamry_ds or 'jobs_summary'
         #
         if h5in_file is None or h5in_file=='':
             raise Exception('Inalid input file.')
+        #
+        if dsets_to_skip is None:
+            dsets_to_skip=[]
         #
         with h5py.File(h5in_file, 'r') as fin:
             #
@@ -2778,7 +2858,15 @@ class SACCT_data_from_h5(SACCT_data_handler):
                 # is this a good idea? this should be lioke self.ky=ary[:], but I always wonder
                 #  if hijackeing the internal __dict__ is a bad idea...
                 #
+                # control which dsets we keep:
+                if ky in dsets_to_skip:
+                    continue
+                if not dsets_to_keep is None and not ky in dsets_to_keep:
+                    continue
+                ####
+                #
                 # Handle jobs sumamry string/byte encoding. NOTE: this could probably be generally applied to all arrays.
+                # for jobs_summary, decode string types
                 if ky == 'jobs_summary':
                     dtp = [(nm, d[0] if (isinstance(d,tuple) and d[0].startswith('|S')) else d ) for nm,d in ary.dtype.descr ]
                     self.__dict__[ky] = numpy.empty( (len(ary), ), dtype=dtp)
@@ -2791,11 +2879,12 @@ class SACCT_data_from_h5(SACCT_data_handler):
                         #self.__dict__[ky][cl] = (ary[cl].astype(str)[:] if (isinstance(tp,tuple) and tp[0].startswith('|S') ) else ary[cl][:])
                         self.__dict__[ky][cl] = ([s.decode() for s in ary[cl]] if (isinstance(tp,tuple) and tp[0].startswith('|S') ) else ary[cl][:])
                 #
+                # load everything else
                 self.__dict__[ky]=ary[:]
             #
             # and attributes...:
             for ky,vl in fin.attrs.items():
-                #TODO: do this elegandly (eg, with a [(ky,f), ...] pair list. For now...
+                #TODO: do this elegantly (eg, with a [(ky,f), ...] pair list. For now...
                 if ky in ('start_date', 'end_date') and isinstance(vl, str):
                     vl = mpd.num2date(mpd.datestr2num(vl))
                 self.__dict__[ky] = vl
@@ -2804,6 +2893,7 @@ class SACCT_data_from_h5(SACCT_data_handler):
         self.dt_mpd_epoch = self.compute_mpd_epoch_dt()
         #
         # Now, modify jobs_summary to use plain string, not byte-array, types?:
+        #  This just does not appear to take, so we might have to continue to live with type-testing.
 #        new_dtype = [(nm, d[0] if (isinstance(d,tuple) and d[0].startswith('|S')) else d )for s,d in self.jobs_summary.dtype.descr )]
 #        new_js = numpy.array(len(self.jobs_summary), dtype=new_dtype)
 #        for cl,d in new_js.dtype.descr:
@@ -4004,7 +4094,8 @@ def array_to_hdf5_dataset(input_array, dataset_name, output_fname='outfile.h5', 
         if tp == '|O':
             #
             #print('*** converting: [{}], {}, {} '.format(nm, tp, input_array[nm][0:20]) )
-            new_type = 'S{}'.format(numpy.max([len(fix_to_ascii(str(s))) for s in input_array[nm] ]) )
+            # max(..., default=1) handles empty arrays; minimum width 1 (h5py rejects 'S0').
+            new_type = 'S{}'.format(max(1, max([len(fix_to_ascii(str(s))) for s in input_array[nm] ], default=1)) )
         #
         # we might actually be able to get rid of this condition. These are HDF5 definitions,
         #  so they might work fine here...
@@ -4142,9 +4233,10 @@ def calc_jobs_summary(data=None, verbose=0, n_cpu=None, step_size=1000):
     if data is None:
         raise Exception('No data provided.')
     if len(data)==0:
-        # NOTE: We'll need to catch these None's, or instead just return data? Which should
-        #. indlude the dtype ?
-        return data
+        # Empty input: return an empty array with the full jobs_summary dtype (incl. NGPUs), so
+        #  downstream column lookups (eg. SACCT_obj['NGPUs']) still work.
+        js_dtype_empty = [(n, t[0] if isinstance(t,tuple) else t) for n,t in data.dtype.descr if n != 'NGPUs'] + [('NGPUs', '<i8')]
+        return numpy.zeros(0, dtype=js_dtype_empty).view(numpy.recarray)
     #
     # TODO: this:
 #    if hasattr(data, 'dtype'):
@@ -5102,9 +5194,11 @@ class SINFO_obj(object):
         if (isinstance(Format_fields, str) and Format_fields.lower() in ('node', 'nodes')):
             Format_fields = self.format_fields_node
         #
-        sinfo_fields = {'--Format': Format_fields,
-                      '--partition': [partition]
+        sinfo_fields = {'--Format': Format_fields
                       }
+        if not partition is None:
+            sinfo_fields['--partition']=[partition]
+        #
         if isinstance(sinfo_prams, dict):
             sinfo_fields.update(sinfo_prams)
         #
@@ -5307,6 +5401,8 @@ class SINFO_obj(object):
         '''
         #print('*** DEBUG: nodelist: ', nodelist)
         # Handle input types as best we can. Trap for bytes and an array, instead of a scalar string.
+        if isinstance(nodelist, bytes):
+            nodelist = nodelist.decode()
         if not isinstance(nodelist, str) or isinstance(nodelist, bytes):
             #nodelist = nodelist[0]
             if isinstance(nodelist[0], bytes):
@@ -5335,10 +5431,21 @@ class SINFO_obj(object):
         # but... let's see if we can just handle the case where self.get_node_features(node) is None, or
         # at least does not have keys()
         #
+        # yoder 20260-11-12: add "not node_feat is None" condition, to handle get_node_feature() errors, namely
+        #. because the NodeList string is too long, so incomplete, so does not get parsed).
+
         return f_agg([kmg_to_num(self.get_node_features(node).get(node_feat, None)) 
                    for node in hpc_nlp.expand_nodelist(nodelist) \
-                   if not (node is None or node.lower()=='none_assigned')
-                   and node_feat in self.get_node_features(node).keys()])
+                   if (not (node is None or node.lower()=='none_assigned')
+                   and not self.get_node_features(node) is None
+                   and node_feat in self.get_node_features(node).keys()
+                   )
+                   ]) 
+
+        # return f_agg([kmg_to_num(self.get_node_features(node).get(node_feat, None)) 
+        #            for node in hpc_nlp.expand_nodelist(nodelist) \
+        #            if not (node is None or node.lower()=='none_assigned')
+        #            and node_feat in self.get_node_features(node).keys()])
         #
         # yoder 2026-10-22: adding hasattr() validation. Not sure what happens if this returns empty...
         # return f_agg([kmg_to_num(self.get_node_features(node).get(node_feat, None)) 

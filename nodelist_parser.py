@@ -53,7 +53,9 @@ Usage as a CLI:
 from __future__ import annotations
 
 import itertools
+import os
 import re
+import subprocess
 import sys
 from collections import defaultdict
 from typing import Iterable, List
@@ -64,6 +66,9 @@ def _split_top_level(s: str, sep: str = ",") -> List[str]:
 
     "sh01-06n[50,52],sh02-01n05" -> ["sh01-06n[50,52]", "sh02-01n05"]
     """
+    if isinstance(s, bytes):
+        s = s.decode()
+    #
     parts = []
     depth = 0
     current = []
@@ -80,7 +85,8 @@ def _split_top_level(s: str, sep: str = ",") -> List[str]:
         else:
             current.append(ch)
     if current:
-        parts.append("".join(current))
+        #parts.append("".join(str(current) ))
+        parts.append("".join(current ))
     return [p for p in parts if p != ""]
 
 
@@ -256,6 +262,99 @@ def compress_nodelist(node_names: Iterable[str]) -> str:
 
     segments.extend(sorted(no_number))
     return ",".join(segments)
+
+
+def _clean_jobids(jobIDs) -> List[str]:
+    """jobIDs as a list of non-empty str, from a list or comma-separated string of str or bytes."""
+    if isinstance(jobIDs, bytes):
+        jobIDs = jobIDs.decode()
+    if isinstance(jobIDs, str):
+        jobIDs = jobIDs.replace(" ", "").split(",")
+    jobIDs = [j.decode() if isinstance(j, bytes) else str(j) for j in jobIDs]
+    return [j for j in jobIDs if j]
+
+
+def _sacct_nodelists(jobIDs: List[str], verbose: bool = False) -> set:
+    """Unique node names for one chunk of jobIDs; halve the chunk and retry if sacct fails."""
+    sacct_cmd = ["sacct", "--allusers", "-X", "-n", "-P", "--format=NodeList", f"--jobs={','.join(jobIDs)}"]
+    res = subprocess.run(sacct_cmd, capture_output=True, text=True)
+    if res.returncode == 0:
+        return set(expand_nodelist_column(res.stdout.splitlines(), unique=True))
+    if len(jobIDs) == 1:
+        raise RuntimeError(f"sacct failed for job {jobIDs[0]} [{res.returncode}]: {res.stderr.strip()}")
+    if verbose:
+        print(f"** sacct failed for {len(jobIDs)} jobIDs; retrying in halves: {res.stderr.strip().splitlines()[-1]}")
+    m = len(jobIDs) // 2
+    return _sacct_nodelists(jobIDs[:m], verbose=verbose) | _sacct_nodelists(jobIDs[m:], verbose=verbose)
+
+
+def jobids_to_nodes(jobIDs, chunk_size: int = 100, verbose: bool = False) -> List[str]:
+    """Sorted list of unique node names used by a collection of jobs.
+
+    Queries sacct for the NodeList of each job allocation (``-X``; the
+    allocation's NodeList includes every node its steps ran on), then
+    expands them with expand_nodelist().
+
+    jobIDs: list or comma-separated string of jobIDs (str or bytes), e.g.
+        ['51040074_0', '51080235']. An array parent jobID ('51040074')
+        returns the nodes of all of its tasks. Jobs that never got nodes
+        (e.g. cancelled while pending) add nothing.
+    chunk_size: jobIDs per sacct call. If slurmdbd rejects a chunk
+        (DBD_GET_JOBS_COND failure; seen with 1000 array-task IDs), the
+        chunk is split in half and retried.
+
+        >>> jobids_to_nodes(jobs_summary['JobID'][jobs_summary['NGPUs'] > 0])
+        ['sh03-12n07', 'sh04-12n29', ...]
+    """
+    jobIDs = _clean_jobids(jobIDs)
+    #
+    if verbose:
+        print(f'*** DEBUG: getting unique nodelilst for {len(jobIDs)}.')
+
+    nodes = set()
+    for k in range(0, len(jobIDs), chunk_size):
+        nodes.update(_sacct_nodelists(jobIDs[k:k + chunk_size], verbose=verbose))
+        if verbose:
+            print(f"** jobids_to_nodes: {min(k + chunk_size, len(jobIDs))}/{len(jobIDs)} jobs, {len(nodes)} nodes")
+    return sorted(nodes)
+
+
+def jobids_to_nodes_parallel(jobIDs, n_workers: int = None, chunk_size: int = 100, pool_type: str = "local",
+                             verbose: bool = False) -> List[str]:
+    """Parallel jobids_to_nodes(): the sacct chunks are queried by a pool of workers.
+
+    n_workers: number of worker processes; default $SLURM_CPUS_PER_TASK
+        (or 1). For pool_type='mpi', the default is None (let mpi4py
+        decide; under `python -m mpi4py.futures` the workers are the other
+        MPI ranks). Each worker runs its own sacct, so keep this modest
+        (e.g. <= 8): every call is a query to the shared Slurm database.
+    chunk_size: jobIDs per sacct call (see jobids_to_nodes()).
+    pool_type: 'local' -> concurrent.futures.ProcessPoolExecutor (one node);
+        'mpi' -> mpi4py.futures.MPIPoolExecutor. Run MPI as, e.g.,
+            srun --export=ALL -n 5 python -m mpi4py.futures my_script.py
+        with my_script.py's main code under if __name__ == '__main__':
+    """
+    if pool_type not in ("local", "mpi"):
+        raise ValueError(f"pool_type must be 'local' or 'mpi', not {pool_type}")
+    if n_workers is None and pool_type == "local":
+        n_workers = int(os.environ.get("SLURM_CPUS_PER_TASK", 1))
+    jobIDs = _clean_jobids(jobIDs)
+    chunks = [jobIDs[k:k + chunk_size] for k in range(0, len(jobIDs), chunk_size)]
+    if len(chunks) <= 1 or (pool_type == "local" and n_workers <= 1):
+        return jobids_to_nodes(jobIDs, chunk_size=chunk_size, verbose=verbose)
+
+    if pool_type == "mpi":
+        from mpi4py.futures import MPIPoolExecutor as Executor
+    else:
+        from concurrent.futures import ProcessPoolExecutor as Executor
+
+    nodes = set()
+    with Executor(max_workers=n_workers) as pool:
+        for k, chunk_nodes in enumerate(pool.map(_sacct_nodelists, chunks), start=1):
+            nodes |= chunk_nodes
+            if verbose:
+                print(f"** jobids_to_nodes_parallel: chunk {k}/{len(chunks)}, {len(nodes)} nodes")
+    return sorted(nodes)
 
 
 def _main(argv: List[str]) -> int:
